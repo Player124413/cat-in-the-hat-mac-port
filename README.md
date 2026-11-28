@@ -1,33 +1,42 @@
-# Cat in the Hat: Mac Port
+# The Cat in the Hat Mac Port
 
-**Play the 2003 Xbox game *The Cat in the Hat* natively on an Apple Silicon Mac.** It runs in true widescreen at up to 4x the original resolution, with HD textures and a modern controller, and needs no emulator.
+**Play the 2003 Xbox game *The Cat in the Hat* natively on an Apple Silicon Mac.** True widescreen, up to 4x the original resolution, optional HD textures and any modern controller. It isn't an emulator: the game is rebuilt as a native Mac app from your own disc.
 
-<!-- Hero screenshot goes here: docs/images/hero.jpg (the house's hall, widescreen, HD) -->
+[![The Cat in the Hat running natively on a Mac, in widescreen with HD textures](docs/images/hero.jpg)](https://pushbackgames.com/cat-in-the-hat/)
 
-> This is an unofficial fan project and an **early test build**. It contains no part of the game. **You need your own copy of the Xbox disc.** The app builds the game from it, on your Mac, in about a minute.
+> Unofficial fan project, **early test build**. It contains no part of the game. **You need your own copy of the original Xbox disc.** The app builds the game from it, on your Mac, in about a minute.
 
 ### [⬇ Download for Mac](https://github.com/debrey2021-sys/cat-in-the-hat-mac-port/releases/latest/download/Cat-in-the-Hat-Mac-Port.dmg)
 
-*Apple Silicon (M1 or newer), macOS 13 or later. About 190 MB. Signed and notarised by Apple.* All versions are on the [releases page](../../releases).
+*Apple Silicon (M1 or newer), macOS 13 Ventura or later. About 195 MB. Signed and notarised by Apple.* All versions are on the [releases page](../../releases). Pictures and more on the [website](https://pushbackgames.com/cat-in-the-hat/).
+
+<!-- Trailer: once it's public on YouTube, link it here as a thumbnail image. -->
 
 ---
 
-## What you get
+## Xbox, 2003 vs this port
 
-<!-- Before/after picture goes here: docs/images/before-after.jpg (Xbox look on the left, this port on the right) -->
+![Trouble Bath on the Xbox in 4:3, and in this port in widescreen with HD textures](docs/images/before-after.jpg)
+
+![A close-up of the Cat: the Xbox's blurry textures on the left, sharp HD textures on the right](docs/images/closeup.jpg)
+
+## What you get
 
 - **Sharp picture.** Up to 4x the Xbox's resolution, sharp on Retina screens.
 - **True widescreen.** The camera shows more at the sides, and the menus and HUD stay in proportion.
 - **Better lighting.** Soft shadows, ambient shading, a light glow, and rippling water in Trouble Bath.
 - **HD textures.** An optional 1.4 GB download inside the app, switched on automatically.
 - **Any controller.** DualSense, DualShock 4, Xbox and Switch Pro pads, over USB or Bluetooth, or the keyboard.
+- **Picked for your Mac.** Three looks, Original, Recommended and Maximum, with Recommended set for the Mac you have.
 - **Mac comforts.** The company logos are skipped, the game pauses when you switch to another app, and your saves stay on your Mac.
+
+![The app: adding your disc, the optional HD textures, and the Play screen](docs/images/app.jpg)
 
 ## How to set it up
 
 1. **Download** the disk image above, open it, and drag the app into Applications.
 2. **Open the app.** If macOS asks whether to open something downloaded from the internet, click **Open**.
-3. **Add your disc.** Drag your Xbox disc image (`.iso`) onto the app's window. The app checks that it's the right disc, then builds the game. This takes about a minute.
+3. **Add your disc.** Drag your Xbox disc image (`.iso`, or a `.zip` holding one) or the game's folder onto the app's window. The app checks it's the right disc, then builds the game. This takes about a minute.
 4. **Get HD (optional).** Click **Download HD** for the HD textures (1.4 GB), or **Play now** to start straight away. You can play while it downloads.
 5. **Press Play.**
 
@@ -40,16 +49,21 @@ After that, just open the app and press Play.
 | **Mac** | Apple Silicon (M1 or newer), macOS 13 Ventura or later |
 | **Game** | Your own disc image of *The Cat in the Hat* for the **original Xbox** (`.iso`, about 1.7 GB) |
 | **Space** | About 5 GB |
-| **Internet** | Only for the optional HD download. The game itself never goes online |
+| **Internet** | Only for two things: the optional HD download, and a once-a-day check for a newer version of the app. The check sends the app's version, your macOS version number and whether the game has been built, nothing else, and can be turned off in About. The game itself never goes online. Details: [privacy](https://pushbackgames.com/privacy/) |
 | **Controller** | Recommended, but not required |
 
 ## Good to know
 
 - The app starts a new game with its own saves.
-- Settings are in the same window as the Play button, on the VIDEO and GAME tabs. Controls can be changed on the INPUT tab.
-- The SYSTEM LINK tab does nothing for this game.
+- Everything is on the app's first screen: **Look** (Original, Recommended or Maximum), **HD textures**, **Controller**, and **Settings** for everything else.
 - The game's movies play in their original quality.
-- **Alt+Enter** toggles full screen, and **F9** shows the frame rate.
+- **Option+Enter** (or **Cmd+Enter**) toggles full screen, and **F9** shows the frame rate.
+- If the game ever quits unexpectedly, the app says so the next time you open it, and **Report it** copies the details for a bug report. Nothing is sent by itself.
+
+## Pictures
+
+![Toyland, Trouble Bath and the jungle world](docs/images/gallery-1.jpg)
+![A musical bonus level, the freezer and the washing machine](docs/images/gallery-2.jpg)
 
 ## Questions
 
@@ -66,18 +80,18 @@ No. Those are different games. This port needs the original Xbox version.
 Not in this release. It's built and tested on Apple Silicon Macs only.
 
 **Is it safe to open?**
-Yes. The app is signed with a Developer ID and notarised by Apple, so macOS opens it normally. It doesn't upload anything.
+Yes. The app is signed with a Developer ID and notarised by Apple, so macOS opens it normally. It never uploads your files or what you do.
 
 **Something looks or sounds wrong.**
 Press **F11** while it's on screen, then [open a bug report](../../issues/new/choose) and attach the files it saves.
 
 ## How it works
 
-The game isn't emulated. The app carries [Recompose](https://github.com/Joshspeakman/recompose), a static recompiler for original Xbox games. The first time you open the app, it translates the game's program from your disc into native Apple Silicon code and builds it on your Mac. The graphics run on Metal, and the sound runs on a model of the Xbox's own sound chip, so 3D sound is mixed the way the console mixed it.
+The game isn't emulated. The app carries [Recompose](https://github.com/Joshspeakman/recompose), a static recompiler for original Xbox games. The first time you open the app, it translates the game's program from your disc into native Apple Silicon code and builds it on your Mac. The graphics run on Metal (through Vulkan and MoltenVK), and the game's sound is mixed on the Mac with the Xbox's own 3D-sound arithmetic.
 
 ## Helping out
 
-Testing other versions of the disc and reporting bugs helps the most. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Testing other versions of the disc and reporting bugs helps the most. See [CONTRIBUTING.md](CONTRIBUTING.md). If you like it, a ⭐ helps other Mac players find it.
 
 ## Credits and licence
 
