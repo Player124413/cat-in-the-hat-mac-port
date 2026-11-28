@@ -6,7 +6,7 @@
 
 > Unofficial fan project, **early test build**. It contains no part of the game. **You need your own copy of the original Xbox disc.** The app builds the game from it, on your Mac, in about a minute.
 
-### [⬇ Download for Mac](https://github.com/debrey2021-sys/cat-in-the-hat-mac-port/releases/latest/download/Cat-in-the-Hat-Mac-Port.dmg)
+### [⬇ Download for Mac](https://github.com/pushbackgames/cat-in-the-hat-mac-port/releases/latest/download/Cat-in-the-Hat-Mac-Port.dmg)
 
 *Apple Silicon (M1 or newer), macOS 13 Ventura or later. About 195 MB. Signed and notarised by Apple.* All versions are on the [releases page](../../releases). Pictures and more on the [website](https://pushbackgames.com/cat-in-the-hat/).
 
