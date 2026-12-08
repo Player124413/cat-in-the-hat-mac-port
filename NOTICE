@@ -1,0 +1,11 @@
+# License Scope
+
+The MIT License in this repository covers only the work by Pushback Games and John DeBrey: the recompiler configuration, runtime, Mac/Metal layer, patches and build scripts that make up this port. This code is being published here under MIT.
+
+The MIT License does NOT cover:
+
+- The original game *The Cat in the Hat* (2003, Xbox)
+- The recompiled game code produced from your disc
+- Any disc assets (textures, sounds, movies, etc.)
+
+Those remain with their respective rights holders. Players must supply their own legally owned copy of the game.
