@@ -1,0 +1,153 @@
+Rim light in the post chain (post_rim / RECOMP_POST_RIM, 0..1, off by default).
+Applies on top of 0008. After applying, regenerate the embedded shader:
+  python3 <port>/tools/post/gen_hlsl_header.py src/d3d/d3d8_post.hlsl src/d3d/d3d8_post_hlsl.h
+Needs post_ao on (it reads the depth the AO pass binds).
+
+--- a/src/d3d/d3d8_post.c
++++ b/src/d3d/d3d8_post.c
+@@ -37,7 +37,7 @@
+ #define LUT_MAX        65
+ 
+ enum { F_AO = 1, F_BLOOM = 2, F_LUT = 4, F_GRADE = 8, F_CAS = 16, F_DEBUG_AO = 32,
+-       F_DEBUG_BLOOM = 64, F_VARIANTS = 128 };
++       F_DEBUG_BLOOM = 64, F_RIM = 128, F_VARIANTS = 256 };
+ enum { P_LINEARIZE, P_GTAO, P_AO_BLUR, P_BLOOM_PRE, P_BLOOM_DOWN, P_BLOOM_UP, P_COUNT };
+ 
+ static const char *const k_pass_macro[P_COUNT] = {
+@@ -76,7 +76,7 @@
+     double lut_strength;
+     int    grade_all;
+     double saturation, contrast, gamma;
+-    double sharpen;
++    double sharpen, rim;
+     int    sharpen_radius;              /* RECOMP_POST_SHARPEN_RADIUS: testing */
+     int    debug;                       /* RECOMP_POST_DEBUG: 1 ao, 2 bloom, 3 depth */
+     int    repeat;                      /* RECOMP_POST_REPEAT: timing only */
+@@ -121,6 +121,12 @@
+                                                    "post_gamma", 1.0), 0.5, 2.0);
+     s.sharpen         = clampd(recomp_config_float("RECOMP_POST_SHARPEN",
+                                                    "post_sharpen", 0.0), 0.0, 1.0);
++    /* post_rim: a soft light along the outlines of things standing in
++     * front of something farther away (characters against the room), from
++     * the depth alone, since the title's characters carry no normals.
++     * Needs post_ao, whose depth it reads. 0 is off. */
++    s.rim             = clampd(recomp_config_float("RECOMP_POST_RIM", "post_rim", 0.0),
++                               0.0, 1.0);
+     /* Testing only, from the environment: RECOMP_POST_DEBUG=ao shows the
+      * occlusion alone (white is none), =bloom the glow alone, =depth the
+      * view distance (red where the depth reads as the sky);
+@@ -231,7 +237,7 @@
+ 
+ static RhiShader *apply_shader(unsigned flags)
+ {
+-    RhiMacro m[8];
++    RhiMacro m[10];
+     int n = 0;
+ 
+     if (g.apply[flags] || g.apply_tried[flags])
+@@ -243,6 +249,7 @@
+     if (flags & F_LUT)   { m[n].name = "USE_LUT";   m[n++].value = "1"; }
+     if (flags & F_GRADE) { m[n].name = "USE_GRADE"; m[n++].value = "1"; }
+     if (flags & F_CAS)   { m[n].name = "USE_CAS";   m[n++].value = "1"; }
++    if (flags & F_RIM)   { m[n].name = "USE_RIM";   m[n++].value = "1"; }
+     if (flags & (F_DEBUG_AO | F_DEBUG_BLOOM)) {
+         m[n].name = "USE_DEBUG";
+         m[n++].value = (flags & F_DEBUG_BLOOM) ? "2" : s.debug == 3 ? "3" : "1";
+@@ -702,6 +709,7 @@
+     k->misc[0] = (float)s.sharpen;
+     k->misc[1] = (float)(g.lut_size ? g.lut_size : 2);
+     k->misc[2] = (float)s.sharpen_radius;
++    k->misc[3] = (float)s.rim;
+     k->dom0[0] = g.dom0[0]; k->dom0[1] = g.dom0[1]; k->dom0[2] = g.dom0[2];
+     k->dom1[0] = g.lut_size ? g.dom1[0] : 1.0f;
+     k->dom1[1] = g.lut_size ? g.dom1[1] : 1.0f;
+@@ -868,6 +876,8 @@
+         flags |= F_GRADE;
+     if (s.sharpen > 0.0)
+         flags |= F_CAS;
++    if (s.rim > 0.0 && (flags & F_AO))  /* reads the depth the AO binds */
++        flags |= F_RIM;
+     if ((s.debug == 1 || s.debug == 3) && (flags & F_AO))
+         flags |= F_DEBUG_AO;
+     if (s.debug == 2 && (flags & F_BLOOM))
+--- a/src/d3d/d3d8_post.hlsl
++++ b/src/d3d/d3d8_post.hlsl
+@@ -36,7 +36,7 @@
+                       * w: falloff, a fraction of the radius */
+     float4 k_bloom;  /* x: threshold, y: knee, z: strength, w: upsample radius (texels) */
+     float4 k_grade;  /* x: saturation, y: contrast, z: 1 / gamma, w: LUT strength */
+-    float4 k_misc;   /* x: CAS sharpness 0..1, y: LUT size N, z: CAS tap distance (px), w: unused */
++    float4 k_misc;   /* x: CAS sharpness 0..1, y: LUT size N, z: CAS tap distance (px), w: rim strength */
+     float4 k_dom0;   /* xyz: the LUT's DOMAIN_MIN */
+     float4 k_dom1;   /* xyz: 1 / (DOMAIN_MAX - DOMAIN_MIN) */
+ };
+@@ -334,6 +334,9 @@
+ #endif
+ #ifndef USE_GRADE
+ #define USE_GRADE 0
++#endif
++#ifndef USE_RIM
++#define USE_RIM 0
+ #endif
+ #ifndef USE_CAS
+ #define USE_CAS 0
+@@ -434,6 +437,42 @@
+ }
+ #endif
+ 
++#if USE_RIM
++/* How much of an outline this pixel is: the share of eight neighbours, a
++ * few pixels out, that lie well behind it, weighted toward the ones above
++ * so the light reads as coming from overhead. 0 inside a surface and on
++ * the far side of an edge; about 0.5 on the near side of a silhouette. */
++float rim_at(int2 f)
++{
++    float z = to_view_z(t_depth.Load(int3(f, 0)));
++    float r = max(1.0, k_out.w / 480.0);
++    int2 hi = int2(k_out.zw) - 1;
++    float e = 0.0, wsum = 0.0;
++    int k;
++
++    if (z >= k_lin.z * 0.999)
++        return 0.0;
++    /* An outline pixel: something well behind it one step out, and the same
++     * surface three steps in. The second test keeps thin things -- a railing,
++     * a tendril, a lamp stem -- from being outlined across their whole width,
++     * which turned dark banisters white. */
++    [unroll] for (k = 0; k < 8; k++) {
++        float a = float(k) * (PI / 4.0);
++        float2 dir = float2(cos(a), sin(a));
++        int2 q = clamp(f + int2(round(dir * r)), int2(0, 0), hi);
++        int2 p = clamp(f - int2(round(dir * r * 3.0)), int2(0, 0), hi);
++        float zn = to_view_z(t_depth.Load(int3(q, 0)));
++        float zi = to_view_z(t_depth.Load(int3(p, 0)));
++        float w = 0.6 - 0.4 * dir.y;                 /* y is down: above weighs more */
++        float outer = saturate((zn - z) / (z * 0.25) - 0.15);
++        float inner = saturate(1.0 - abs(zi - z) / (z * 0.08));
++        e += w * outer * inner;
++        wsum += w;
++    }
++    return e / wsum;
++}
++#endif
++
+ float4 ps_main(VSOut i) : SV_Target
+ {
+     int2 f = int2(i.pos.xy);
+@@ -473,6 +512,16 @@
+         float ao = lerp(1.0, ao_at(f), k_ao.y);
+         lin *= multibounce(ao, saturate(lin));
+ #endif
++#if USE_RIM
++        /* Screened toward a warm white, so it lifts dark edges most and
++         * never clips a bright one. */
++        {
++            float rim = saturate(rim_at(f) * 2.0) * k_misc.w;
++            /* Light added in the surface's own colour, warm-tinted: an edge
++             * catches light, it is not painted over. */
++            lin = lin + rim * (lin * 0.8 + float3(0.10, 0.095, 0.085));
++        }
++#endif
+ #if USE_BLOOM
+         /* Added as a screen, a + b - a*b: the same as adding where the
+          * scene is dark, but it never takes a channel past 1, so a bright

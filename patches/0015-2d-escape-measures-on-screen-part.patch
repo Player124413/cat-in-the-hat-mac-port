@@ -1,0 +1,26 @@
+diff --git a/src/d3d/d3d8_device.c b/src/d3d/d3d8_device.c
+index 0b98ba8..8fe854e 100644
+--- a/src/d3d/d3d8_device.c
++++ b/src/d3d/d3d8_device.c
+@@ -2953,6 +3106,21 @@ BOOL d3d8_draw_escapes_squeeze(const void *vertices, UINT stride, UINT count)
+     if (!guest_w || !draw_extent(vertices, stride, count, &lo, &hi))
+         return FALSE;
+ 
++    /* Only the part of the draw on the screen counts: what lies past an edge
++     * is clipped and covers nothing. The Cat in the Hat's menu words fly in
++     * from off the screen, one draw per word with every letter in it, and a
++     * word with a letter still at x = -240 measured 120% of the width. It
++     * escaped as a backdrop and was stretched, while its drop shadow, drawn
++     * just before it, had no letter that far out and stayed in the 4:3 box:
++     * two copies of the menu, a third apart, for the three seconds of the
++     * fly-in. A backdrop that runs past both edges still covers all of it. */
++    if (lo < 0.0f)
++        lo = 0.0f;
++    if (hi > (float)guest_w)
++        hi = (float)guest_w;
++    if (hi <= lo)
++        return FALSE;
++
+     /* How much of the width the draw covers, in the title's own screen
+      * pixels. Coverage rather than "touches both edges": this title
+      * builds its backdrop from overlapping strips, and the ones that run

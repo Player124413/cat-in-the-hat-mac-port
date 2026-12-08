@@ -1,0 +1,87 @@
+diff --git a/src/d3d/d3d8_combiners.c b/src/d3d/d3d8_combiners.c
+index 4cb4a73..71123db 100644
+--- a/src/d3d/d3d8_combiners.c
++++ b/src/d3d/d3d8_combiners.c
+@@ -34,6 +34,7 @@
+ 
+ #include "d3d8_internal.h"
+ #include "d3d8_combiners.h"
++#include "recomp_config.h"   /* shadow_soft */
+ #include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -670,6 +671,21 @@ static const char *output_map_suffix(NV2AOutputMapping map)
+ static int emit_shadow_compare(char *buf, int bufsize, int *poff, int i)
+ {
+     int off = *poff;
++    static double soft = -1.0;
++
++    /* shadow_soft (RECOMP_D3D8_SHADOW_SOFT): widen the compare's soft edge to
++     * this many 256ths of the shadow map's width either side; 0 (the
++     * default) is the hardware's own one-texel edge. Read once: it is
++     * written into the shader, so a change takes a restart. */
++    if (soft < 0.0) {
++        soft = recomp_config_float("RECOMP_D3D8_SHADOW_SOFT", "shadow_soft", 0.0);
++        if (!(soft > 0.0))
++            soft = 0.0;
++        if (soft > 16.0)
++            soft = 16.0;
++        if (soft > 0.0)
++            fprintf(stderr, "D3D8: shadow_soft %.2f: shadow edges widened\n", soft);
++    }
+ 
+     EMIT("    {\n");
+     EMIT("        float4 q = input.tc%d;\n", i);
+@@ -681,11 +697,29 @@ static int emit_shadow_compare(char *buf, int bufsize, int *poff, int i)
+     EMIT("        float2 p = uv * sz - 0.5;\n");
+     EMIT("        float2 f = frac(p);\n");
+     EMIT("        int2 c0 = (int2)floor(p), hi = (int2)sz - 1;\n");
+-    EMIT("        float s00 = shadow_test(tex%d.Load(int3(clamp(c0, 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("        float s10 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(1, 0), 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("        float s01 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(0, 1), 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("        float s11 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(1, 1), 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("        float s = lerp(lerp(s00, s10, f.x), lerp(s01, s11, f.x), f.y);\n");
++    if (soft <= 0.0) {
++        EMIT("        float s = shadow_pcf(tex%d, p, hi, m, ref);\n", i);
++    } else {
++        /* shadow_soft: 16 of those, on a 4x4 grid reaching `soft`
++         * 256ths of the map's width either side, weighted as a tent and
++         * turned by a per-pixel angle, so the spacing between taps
++         * shows as fine grain (averaged by the resolve) rather than as
++         * steps. */
++        EMIT("        float2 rad = %.4f / 256.0 * sz;\n", soft);
++        EMIT("        float ang = 6.2831853 * frac(52.9829189 * frac(dot(input.pos.xy, "
++             "float2(0.06711056, 0.00583715))));\n");
++        EMIT("        float2 cs = float2(cos(ang), sin(ang));\n");
++        EMIT("        float s = 0.0, wsum = 0.0;\n");
++        EMIT("        [unroll] for (int gy = 0; gy < 4; gy++)\n");
++        EMIT("        [unroll] for (int gx = 0; gx < 4; gx++) {\n");
++        EMIT("            float2 g = (float2(gx, gy) - 1.5) / 1.5;\n");
++        EMIT("            float2 o = float2(g.x * cs.x - g.y * cs.y, g.x * cs.y + g.y * cs.x) * rad;\n");
++        EMIT("            float w = (1.75 - abs(g.x)) * (1.75 - abs(g.y));\n");
++        EMIT("            s += w * shadow_pcf(tex%d, p + o, hi, m, ref);\n", i);
++        EMIT("            wsum += w;\n");
++        EMIT("        }\n");
++        EMIT("        s /= wsum;\n");
++    }
+     /* RECOMP_D3D8_SHADOW_VIEW: the draw shows one of these instead
+      * of its colour -- 1 the stored depth, 2 the reference r/q, 3 and
+      * 4 the texel position across and down, 5 the filtered test, 6
+@@ -927,6 +961,17 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
+         EMIT("    default: return 1.0;\n");
+         EMIT("    }\n");
+         EMIT("}\n\n");
++        /* Four neighbouring texels compared and filtered bilinearly at p
++         * (texel units, centres at .5): the hardware's own soft edge. */
++        EMIT("float shadow_pcf(Texture2D t, float2 p, int2 hi, float m, float ref) {\n");
++        EMIT("    float2 f = frac(p);\n");
++        EMIT("    int2 c0 = (int2)floor(p);\n");
++        EMIT("    float s00 = shadow_test(t.Load(int3(clamp(c0, 0, hi), 0)).r * m, ref);\n");
++        EMIT("    float s10 = shadow_test(t.Load(int3(clamp(c0 + int2(1, 0), 0, hi), 0)).r * m, ref);\n");
++        EMIT("    float s01 = shadow_test(t.Load(int3(clamp(c0 + int2(0, 1), 0, hi), 0)).r * m, ref);\n");
++        EMIT("    float s11 = shadow_test(t.Load(int3(clamp(c0 + int2(1, 1), 0, hi), 0)).r * m, ref);\n");
++        EMIT("    return lerp(lerp(s00, s10, f.x), lerp(s01, s11, f.x), f.y);\n");
++        EMIT("}\n\n");
+     }
+ 
+     /* The dot-product stages' input mappings, PS_DOTMAPPING_* (xemu psh.c

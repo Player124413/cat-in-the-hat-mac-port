@@ -1,0 +1,71 @@
+Soft shadows: test the grid's corners first
+
+shadow_soft (patch 0012) takes 16 bilinear shadow-map taps for every pixel
+of every draw that samples a shadow map, 64 loads, whether or not the pixel
+is near a shadow's edge. The four corner taps of the 4x4 grid are now taken
+first; where they agree on fully lit or fully shadowed -- everywhere but
+near an edge -- that is the result, and the other twelve are not fetched.
+Near an edge the full grid is evaluated as before.
+
+Measured in The Cat in the Hat's hall at 4x (play settings): the GPU's time
+per 60 Hz period went from 26.6 ms to 6-10 ms, so the frame interpolation's
+in-between frames are drawn there instead of held (299 of 300 shown, was 0).
+At 3x, 16.3 ms to 5.8 ms. One replayed 4x hall frame: hard shadows 6.4 ms,
+soft before 10.9 ms, soft now 7.6 ms. The clock level's shadows (the Cat's
+feet and tail, run sp15fast against sp15) look the same as before.
+
+Only changes anything with shadow_soft > 0 (off by default). Shared HLSL
+generator: needs the Windows TS2/BLiNX regression before upstream.
+
+--- a/src/d3d/d3d8_combiners.c
++++ b/src/d3d/d3d8_combiners.c
+@@ -704,21 +704,39 @@
+          * 256ths of the map's width either side, weighted as a tent and
+          * turned by a per-pixel angle, so the spacing between taps
+          * shows as fine grain (averaged by the resolve) rather than as
+-         * steps. */
++         * steps.
++         * The grid's four corners are tested first: where they agree on
++         * fully lit or fully shadowed -- everywhere but near an edge --
++         * that is the answer, and the other twelve are never fetched. In
++         * The Cat in the Hat's hall at 4x that took the GPU's time per
++         * 60 Hz period from about 26 ms to about 8 (one 4x replayed frame:
++         * 10.9 ms to 7.6, hard shadows 6.4), with the same shadows. */
+         EMIT("        float2 rad = %.4f / 256.0 * sz;\n", soft);
+         EMIT("        float ang = 6.2831853 * frac(52.9829189 * frac(dot(input.pos.xy, "
+              "float2(0.06711056, 0.00583715))));\n");
+         EMIT("        float2 cs = float2(cos(ang), sin(ang));\n");
+-        EMIT("        float s = 0.0, wsum = 0.0;\n");
+-        EMIT("        [unroll] for (int gy = 0; gy < 4; gy++)\n");
+-        EMIT("        [unroll] for (int gx = 0; gx < 4; gx++) {\n");
+-        EMIT("            float2 g = (float2(gx, gy) - 1.5) / 1.5;\n");
+-        EMIT("            float2 o = float2(g.x * cs.x - g.y * cs.y, g.x * cs.y + g.y * cs.x) * rad;\n");
+-        EMIT("            float w = (1.75 - abs(g.x)) * (1.75 - abs(g.y));\n");
+-        EMIT("            s += w * shadow_pcf(tex%d, p + o, hi, m, ref);\n", i);
+-        EMIT("            wsum += w;\n");
++        EMIT("        float2 k0 = float2(cs.x - cs.y, cs.y + cs.x) * rad;\n");
++        EMIT("        float2 k1 = float2(cs.x + cs.y, cs.y - cs.x) * rad;\n");
++        EMIT("        float e0 = shadow_pcf(tex%d, p + k0, hi, m, ref);\n", i);
++        EMIT("        float e1 = shadow_pcf(tex%d, p - k0, hi, m, ref);\n", i);
++        EMIT("        float e2 = shadow_pcf(tex%d, p + k1, hi, m, ref);\n", i);
++        EMIT("        float e3 = shadow_pcf(tex%d, p - k1, hi, m, ref);\n", i);
++        EMIT("        float emin = min(min(e0, e1), min(e2, e3));\n");
++        EMIT("        float emax = max(max(e0, e1), max(e2, e3));\n");
++        EMIT("        float s = emin;\n");
++        EMIT("        [branch] if (emax > 0.0 && emin < 1.0) {\n");
++        EMIT("            float wsum = 0.0;\n");
++        EMIT("            s = 0.0;\n");
++        EMIT("            [unroll] for (int gy = 0; gy < 4; gy++)\n");
++        EMIT("            [unroll] for (int gx = 0; gx < 4; gx++) {\n");
++        EMIT("                float2 g = (float2(gx, gy) - 1.5) / 1.5;\n");
++        EMIT("                float2 o = float2(g.x * cs.x - g.y * cs.y, g.x * cs.y + g.y * cs.x) * rad;\n");
++        EMIT("                float w = (1.75 - abs(g.x)) * (1.75 - abs(g.y));\n");
++        EMIT("                s += w * shadow_pcf(tex%d, p + o, hi, m, ref);\n", i);
++        EMIT("                wsum += w;\n");
++        EMIT("            }\n");
++        EMIT("            s /= wsum;\n");
+         EMIT("        }\n");
+-        EMIT("        s /= wsum;\n");
+     }
+     /* RECOMP_D3D8_SHADOW_VIEW: the draw shows one of these instead
+      * of its colour -- 1 the stored depth, 2 the reference r/q, 3 and

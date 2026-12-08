@@ -1,0 +1,318 @@
+--- a/src/launcher/launcher.c
++++ b/src/launcher/launcher.c
+@@ -588,6 +588,7 @@
+ static char   g_source[LAUNCHER_PATH];  /* the disc: typed, picked or remembered */
+ static char   g_rel_error[2048];
+ static int    g_rel_unsupported;
++static int    g_rel_player;             /* the error is the player's to fix: their file, room */
+ static char   g_rel_note[200];
+ static double g_build_progress;
+ static char   g_build_label[96], g_build_detail[200];
+@@ -2238,7 +2239,7 @@
+     argv[2] = "--source"; argv[3] = g_source;
+     argv[4] = NULL;
+     g_rel_error[0] = g_rel_note[0] = '\0';
+-    g_rel_unsupported = g_build_cancelled = 0;
++    g_rel_unsupported = g_rel_player = g_build_cancelled = 0;
+     g_build_progress = 0.0;
+     snprintf(g_build_label, sizeof g_build_label, "Starting");
+     g_build_detail[0] = '\0';
+@@ -2269,6 +2270,7 @@
+     } else if (strcmp(ev, "error") == 0) {
+         json_str(line, "message", g_rel_error, sizeof g_rel_error);
+         g_rel_unsupported = strstr(line, "\"unsupported\":true") != NULL;
++        g_rel_player = strstr(line, "\"player\":true") != NULL;
+         /* Another copy of the game: relinking can't help, building can. */
+         if (strstr(line, "\"rebuild\":true"))
+             g_rel_moved = 0;
+--- a/src/launcher/launcher_home.inc
++++ b/src/launcher/launcher_home.inc
+@@ -25,6 +25,8 @@
+  */
+ 
+ #include <math.h>
++#include <sys/stat.h>
++#include <time.h>
+ #if defined(__APPLE__)
+ #include <sys/sysctl.h>
+ #endif
+@@ -138,7 +140,7 @@
+ /* The ids of things that can be focused. */
+ enum {
+     ID_NONE = 0,
+-    ID_PLAY = 1, ID_QUIT, ID_BANNER,
++    ID_PLAY = 1, ID_QUIT, ID_BANNER, ID_BANNER_CLOSE,
+     ID_TILE = 10,                       /* + 0..3 */
+     ID_BTN = 20,                        /* + 0..3: a screen's buttons, left to right */
+     ID_PRESET = 30,                     /* + 0..2 */
+@@ -1135,6 +1137,47 @@
+     return 1;
+ }
+ 
++/* Set when the game's last session ended without closing: it crashed, or
++ * froze and was forced to quit. The front screen then offers a report. */
++static int h_crashed;
++
++/* The game writes "[KERNEL] exiting:" when it closes (the window, Cmd+Q);
++ * a session that died some other way ends without it. Each log is looked at
++ * once (crash-seen holds the time of the last one seen), and a log written
++ * in the last 20 seconds may belong to a game that is still running. */
++static void h_check_last_session(void)
++{
++    static char tail[65537];
++    char log[LAUNCHER_PATH + 32], seen_path[LAUNCHER_PATH + 32], seen[32], stamp[32];
++    struct stat st;
++    FILE *f;
++    long size;
++    size_t got;
++
++    if (!h_game_log(log, sizeof log) || stat(log, &st) != 0 || st.st_size == 0)
++        return;
++    if (time(NULL) - st.st_mtime < 20)
++        return;
++    snprintf(stamp, sizeof stamp, "%lld\n", (long long)st.st_mtime);
++    snprintf(seen_path, sizeof seen_path, "%s/crash-seen", g_user_dir);
++    if (read_small_file(seen_path, seen, sizeof seen) && !strcmp(seen, stamp))
++        return;
++    if (!(f = fopen(log, "rb")))
++        return;
++    fseek(f, 0, SEEK_END);
++    size = ftell(f);
++    fseek(f, size > 65536 ? size - 65536 : 0, SEEK_SET);
++    got = fread(tail, 1, sizeof tail - 1, f);
++    fclose(f);
++    tail[got] = '\0';
++    if (!strstr(tail, "[KERNEL] exiting:"))
++        h_crashed = 1;
++    if ((f = fopen(seen_path, "wb"))) {
++        fputs(stamp, f);
++        fclose(f);
++    }
++}
++
+ static void h_sysctl_text(const char *name, char *out, size_t n)
+ {
+     out[0] = '\0';
+@@ -1272,9 +1315,10 @@
+         return;
+     }
+     if (HOME_REPORT_URL[0]) {
+-        size_t n = strlen(HOME_REPORT_URL);
+-        snprintf(url, sizeof url, "%s%s", HOME_REPORT_URL,
+-                 n > 7 && !strcmp(HOME_REPORT_URL + n - 7, "/issues") ? "/new" : "");
++        const char *base = HOME_REPORT_URL;
++        size_t n = strlen(base);
++        snprintf(url, sizeof url, "%s%s", base,
++                 n > 7 && !strcmp(base + n - 7, "/issues") ? "/new" : "");
+         lhost_open_folder(url);
+         h_say("Report copied. Paste it into the page that opened.");
+     } else {
+@@ -1366,7 +1410,8 @@
+ static void h_draw_front(void)
+ {
+     int moved = h_disc_moved();
+-    int banner = moved;
++    int crashed = !moved && h_crashed && g_rel == REL_READY;
++    int banner = moved || crashed;
+     int gap = banner ? 20 : 40;
+     int banner_h = 74;
+     int total = 203 + gap + 96 + gap + 108 + (banner ? banner_h + gap : 0);
+@@ -1381,8 +1426,24 @@
+     h_background();
+     art = h_backdrop_front();
+ 
+-    if (banner) {
++    if (crashed) {
+         ThemeRect b = hr((H_W - 864) / 2, y, 864, banner_h);
++        int bw = h_button_w("Report it", NULL), cw = h_button_w("Not now", NULL);
++        int by = b.y + (b.h - H_BTN_H) / 2;
++
++        h_box(b, 1.0);
++        h_text(hr(b.x + 16, b.y + 12, 560, 27), "The game closed unexpectedly last time.", 22,
++               400, HOME_TEXT_RGB, THEME_LEFT);
++        h_text(hr(b.x + 16, b.y + 12 + 29, 560, 20),
++               "Report it copies the details. Nothing is sent by itself.", 15, 400,
++               HOME_MUTED_RGB, THEME_LEFT);
++        h_button(hr(b.x + b.w - 16 - bw, by, bw, H_BTN_H), "Report it", NULL, HB_PRIMARY,
++                 ID_BANNER, 1.0);
++        h_button(hr(b.x + b.w - 16 - bw - 12 - cw, by, cw, H_BTN_H), "Not now", NULL,
++                 HB_SECONDARY, ID_BANNER_CLOSE, 1.0);
++        y += banner_h + 16;
++    } else if (banner) {
++        ThemeRect b = hr((H_W - 864) / 2, y, 864, banner_h);
+         int bw = h_button_w("Show me where it is", NULL);
+ 
+         h_box(b, 1.0);
+@@ -1461,7 +1522,9 @@
+         if (h_is_focus(ID_QUIT))
+             h_focus_ring(q, 8, 2);
+         h_item(q, ID_QUIT);
+-        snprintf(ver, sizeof ver, "%s \xc2\xb7 v%s", HOME_STUDIO,
++        /* Release versions are tags ("v0.7-test"); "v" only where missing. */
++        snprintf(ver, sizeof ver, "%s \xc2\xb7 %s%s", HOME_STUDIO,
++                 g_release_version[0] == 'v' ? "" : "v",
+                  g_release_version[0] ? g_release_version : "dev");
+         h_text(hr(H_W - 40 - 400, H_AREA_H - 13 - 23, 400, 23), ver, 18, 400, HOME_TEXT_RGB,
+                THEME_RIGHT);
+@@ -1526,7 +1589,7 @@
+     } else {
+         theme_rrect(z, 20, HOME_WELL_RGB, 1.0);
+         theme_rrect_stroke(z, 20, 2, HOME_DASHED_RGB, 1.0, 8);
+-        h_text(z, "Drop a disc image (.iso) or a folder here", 24, 400, HOME_TEXT_RGB,
++        h_text(z, "Drop a disc image (.iso or .zip) or a folder here", 24, 400, HOME_TEXT_RGB,
+                THEME_CENTRE);
+     }
+     h_buttons(H_W / 2, 420, b, 2, h_drag_over ? 0.35 : 1.0);
+@@ -1619,17 +1682,32 @@
+     h_hints_choose_back(1, 0);
+ }
+ 
++/* The builder's message for the player: its first paragraph (the path and
++ * the detail after a blank line are for the log and a report). */
++static void h_error_text(char *out, size_t n)
++{
++    const char *end = strstr(g_rel_error, "\n\n");
++    size_t len = end ? (size_t)(end - g_rel_error) : strlen(g_rel_error);
++
++    if (len >= n)
++        len = n - 1;
++    memcpy(out, g_rel_error, len);
++    out[len] = '\0';
++}
++
+ static void h_draw_message(void)
+ {
+     int y = (H_AREA_H - (40 + 20 + 80 + 20 + H_BTN_H)) / 2;
+     HBtn b[1] = { { "Try again", NULL, HB_PRIMARY } };
+     int moved = g_rel_translocated;
++    char msg[600];
+ 
+     h_default = ID_BTN;
+     h_background();
+     h_heading(y, moved ? "Move the app first" : "Something stopped the build");
+     y += 60;
+-    h_line(y, g_rel_error, 18, HOME_TEXT2_RGB);
++    h_error_text(msg, sizeof msg);
++    h_line(y, msg, 18, HOME_TEXT2_RGB);
+     y += 80 + 20;
+     h_buttons(H_W / 2, y, b, 1, 1.0);
+     h_hints_choose_back(1, 0);
+@@ -1718,6 +1796,50 @@
+     h_hints_choose_back(2, 0);
+ }
+ 
++/* A failure the player fixes: no room on the disk (Try again first) or the
++ * file they chose (Choose another first). */
++static int h_failed_space(void)
++{
++    return strstr(g_rel_error, "free space") || strstr(g_rel_error, "out of disk space");
++}
++
++/* The buttons of the player's-fix failure screen, in the order drawn. */
++enum { HF_CHOOSE, HF_AGAIN, HF_REPORT };
++
++static int h_failed_button(int i)
++{
++    static const int file_first[3] = { HF_CHOOSE, HF_AGAIN, HF_REPORT };
++    static const int space_first[3] = { HF_AGAIN, HF_CHOOSE, HF_REPORT };
++
++    return (h_failed_space() ? space_first : file_first)[i];
++}
++
++static void h_draw_failed_player(void)
++{
++    static const char *const names[3] = { "Choose another file\xe2\x80\xa6", "Try again",
++                                          "Report it" };
++    HBtn b[3];
++    char msg[600];
++    int i;
++
++    for (i = 0; i < 3; i++) {
++        b[i].label = names[h_failed_button(i)];
++        b[i].tag = NULL;
++        b[i].st = i ? HB_SECONDARY : HB_PRIMARY;
++    }
++    h_default = ID_BTN;
++    h_background();
++    h_heading(168, "The build didn't finish.");
++    h_error_text(msg, sizeof msg);
++    theme_text_px_wrapped(hr(90, 232, H_W - 180, 76), msg, 19, 400, HOME_TEXT_RGB, 1.0,
++                          THEME_CENTRE, 1.3);
++    h_buttons(H_W / 2, 330, b, 3, 1.0);
++    h_text(hr(0, 398, H_W, 23),
++           "Report it copies the details for a report. Nothing is sent by itself.", 17, 400,
++           HOME_MUTED_RGB, THEME_CENTRE);
++    h_hints_choose_back(1, 0);
++}
++
+ static void h_draw_failed(void)
+ {
+     HBtn b[3] = { { "Try again", NULL, HB_PRIMARY }, { "Report it", NULL, HB_SECONDARY },
+@@ -1726,6 +1848,10 @@
+     int step = h_build_stage_failed >= 0 ? h_build_stage_failed : 2;
+     double sw;
+ 
++    if (g_rel_player) {
++        h_draw_failed_player();
++        return;
++    }
+     h_default = ID_BTN;
+     h_background();
+     h_heading(200, "The build didn't finish.");
+@@ -2628,7 +2754,9 @@
+     case HS_FRONT:
+         if (id == ID_PLAY) h_play();
+         else if (id == ID_QUIT) lhost_close();
+-        else if (id == ID_BANNER) h_pick_disc(0);
++        else if (id == ID_BANNER && h_disc_moved()) h_pick_disc(0);
++        else if (id == ID_BANNER) { h_crashed = 0; h_report_game(); }
++        else if (id == ID_BANNER_CLOSE) h_crashed = 0;
+         else if (id == ID_TILE + 0) h_open_view(HV_LOOK, HV_FRONT, -1);
+         else if (id == ID_TILE + 1) h_hd_tile();
+         else if (id == ID_TILE + 2) h_open_view(HV_CONTROLS, HV_FRONT, -1);
+@@ -2659,6 +2787,14 @@
+         else if (id == ID_BTN + 1) h_cancel_build();
+         break;
+     case HS_FAILED:
++        if (g_rel_player) {
++            int which = id >= ID_BTN && id < ID_BTN + 3 ? h_failed_button(id - ID_BTN) : -1;
++
++            if (which == HF_CHOOSE) h_pick_disc(0);
++            else if (which == HF_AGAIN) { h_build_failed = 0; release_start_build(); }
++            else if (which == HF_REPORT) h_report_build();
++            break;
++        }
+         if (id == ID_BTN) { h_build_failed = 0; release_start_build(); }
+         else if (id == ID_BTN + 1) h_report_build();
+         else if (id == ID_BTN + 2) h_open_log();
+@@ -3109,6 +3245,8 @@
+     const char *forced = getenv("RECOMP_LAUNCHER_SCREEN");
+ 
+     h_build_rows();
++    if (g_release && g_user_dir[0])
++        h_check_last_session();
+     if (forced && *forced) {
+         const char *log = getenv("RECOMP_LAUNCHER_REPORT_LOG");
+         h_force(forced);
+--- a/src/launcher/launcher_sdl.c
++++ b/src/launcher/launcher_sdl.c
+@@ -315,7 +315,7 @@
+ int lhost_pick(int folder)
+ {
+     static const SDL_DialogFileFilter k_images[] = {
+-        { "Xbox disc image", "iso;xiso" },
++        { "Xbox disc image", "iso;xiso;zip" },
+         { "All files", "*" },
+     };
+ 
+--- a/src/launcher/launcher_win32.c
++++ b/src/launcher/launcher_win32.c
+@@ -353,7 +353,7 @@
+ int lhost_pick(int folder)
+ {
+     static const COMDLG_FILTERSPEC k_images[] = {
+-        { L"Xbox disc images (*.iso, *.xiso)", L"*.iso;*.xiso" },
++        { L"Xbox disc images (*.iso, *.xiso, *.zip)", L"*.iso;*.xiso;*.zip" },
+         { L"All files", L"*.*" },
+     };
+     IFileOpenDialog *dlg = NULL;

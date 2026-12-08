@@ -1,0 +1,203 @@
+Soft shadows: no light ring round a shadow drawn as a colour
+
+The Cat in the Hat draws its floor shadows with a receiver pass
+(shadow.xpu): r0.rgb = t0, out.rgb = r0, alpha (1 - t0.b) * fade / 2,
+blended over the level. t0 is the shadow-map test. On the hardware it is
+0 or 1 almost everywhere, so the blended colour is black wherever the
+blend shows. With shadow_soft (patch 0012) the test is a fraction across
+the edge, and that fraction reached the screen as a grey: a light outline
+round every shadow on a floor darker than it (the hall's wood and carpet,
+the garage; reported from hand play as "the shadow under the furnace looks
+weird" and "shadows under the Cat look off").
+
+The generator now recognises a final RGB that is only a copy of a shadow
+stage (through plain copies in the general stages, unsigned or signed
+identity reads) and, with shadow_soft on, keeps that colour black until
+the test is fully lit: result.rgb *= step(1.0, r_t<n>.x). The alpha keeps
+the soft value, so the shadow is the soft darkening the blend means.
+Characters' own shadow term (animshadow.xpu, a product, not a copy) is
+untouched. RECOMP_D3D8_SHADOW_RING=1 leaves the old colour in, for
+comparing.
+
+Checked: hall runs ringA (ring kept) and ringC (fixed) at play settings;
+the PS dump shows the step on the receiver shader only; no shader errors.
+Only changes anything with shadow_soft > 0 (off by default). Shared HLSL
+generator: needs the Windows TS2/BLiNX regression before upstream.
+
+--- a/src/d3d/d3d8_combiners.c
++++ b/src/d3d/d3d8_combiners.c
+@@ -668,15 +668,14 @@
+  * (emit_xbox_textures) as well as the plain sampler kinds -- so the
+  * compare does not depend on how the stage's mode reached the host. The
+  * caller declares r_t<i>. */
+-static int emit_shadow_compare(char *buf, int bufsize, int *poff, int i)
++/* shadow_soft (RECOMP_D3D8_SHADOW_SOFT): widen the compare's soft edge to
++ * this many 256ths of the shadow map's width either side; 0 (the default)
++ * is the hardware's own one-texel edge. Read once: it is written into the
++ * shader, so a change takes a restart. */
++static double shadow_soft_amount(void)
+ {
+-    int off = *poff;
+     static double soft = -1.0;
+ 
+-    /* shadow_soft (RECOMP_D3D8_SHADOW_SOFT): widen the compare's soft edge to
+-     * this many 256ths of the shadow map's width either side; 0 (the
+-     * default) is the hardware's own one-texel edge. Read once: it is
+-     * written into the shader, so a change takes a restart. */
+     if (soft < 0.0) {
+         soft = recomp_config_float("RECOMP_D3D8_SHADOW_SOFT", "shadow_soft", 0.0);
+         if (!(soft > 0.0))
+@@ -686,7 +685,14 @@
+         if (soft > 0.0)
+             fprintf(stderr, "D3D8: shadow_soft %.2f: shadow edges widened\n", soft);
+     }
++    return soft;
++}
+ 
++static int emit_shadow_compare(char *buf, int bufsize, int *poff, int i)
++{
++    int off = *poff;
++    double soft = shadow_soft_amount();
++
+     EMIT("    {\n");
+     EMIT("        float4 q = input.tc%d;\n", i);
+     EMIT("        float qw = abs(q.w) > 1e-20 ? q.w : 1.0;\n");
+@@ -861,8 +867,109 @@
+     }
+     *poff = off;
+     return off;
++}
++
++/* The shadow test drawn as a colour: whether the final combiner's RGB is
++ * nothing but a copy of a shadow stage's result, and which stage. The Cat in
++ * the Hat's shadow receiver (shadow.xpu) is r0.rgb = t0; out.rgb = r0 with
++ * alpha (1 - t0.b) * fade / 2, blended over the floor: black at half strength
++ * where the test says shadowed. On the hardware the test is 0 or 1 almost
++ * everywhere, so the colour is black wherever the blend shows any. A soft
++ * test (shadow_soft) is a fraction across the edge, and the fraction then
++ * reaches the screen as a grey at alpha (1 - s) * fade / 2: a light ring
++ * round every shadow on a floor darker than that grey (the hall's carpet,
++ * the garage). The generator then keeps the colour black until the test is
++ * fully lit (d3d8_combiners_generate_hlsl), which is what the blend means.
++ * Copies only: A*B with one side 1 and the other the register as read, or
++ * C*D likewise, or their sum with the other product 0, read as they are, no
++ * dot, no mux, no output shift. Returns the stage, or -1. */
++static int is_one(const NV2ACombinerInput *in)
++{
++    return in->reg == NV2A_REG_ZERO && in->mapping == NV2A_MAP_UNSIGNED_INVERT;
+ }
+ 
++static int is_zero(const NV2ACombinerInput *in)
++{
++    return in->reg == NV2A_REG_ZERO && in->mapping == NV2A_MAP_UNSIGNED_IDENTITY;
++}
++
++/* Read as it is: unsigned or signed identity (the same for a test result,
++ * which is 0..1; the receiver's stage 0 reads t0 signed). */
++static int is_plain(const NV2ACombinerInput *in)
++{
++    return !in->alpha_rep && in->reg != NV2A_REG_ZERO &&
++           (in->mapping == NV2A_MAP_UNSIGNED_IDENTITY ||
++            in->mapping == NV2A_MAP_SIGNED_IDENTITY);
++}
++
++/* The register a product copies (A*B with one side 1), NV2A_REG_ZERO for a
++ * product that is 0, or -1 for anything else. */
++static int product_copy(const NV2ACombinerInput *a, const NV2ACombinerInput *b)
++{
++    if (is_zero(a) || is_zero(b))
++        return NV2A_REG_ZERO;
++    if (is_one(a) && is_plain(b))
++        return b->reg;
++    if (is_one(b) && is_plain(a))
++        return a->reg;
++    return -1;
++}
++
++/* What register reg's RGB is a copy of when stage `before` reads it. */
++static int rgb_source(const NV2ACombinerState *state, int reg, int before)
++{
++    int st;
++
++    if (reg != NV2A_REG_R0 && reg != NV2A_REG_R1)
++        return reg;
++    for (st = before - 1; st >= 0; st--) {
++        const NV2ACombinerOutput *o = &state->stages[st].rgb_output;
++        const NV2ACombinerInput *in = state->stages[st].rgb_input;
++        int ab, cd;
++
++        if (o->sum_dst != reg && o->cd_dst != reg && o->ab_dst != reg)
++            continue;
++        if (o->output_map != NV2A_OUT_IDENTITY || o->ab_dot || o->cd_dot || o->mux_sum)
++            return -1;
++        ab = (o->ab_dot) ? -1 : product_copy(&in[0], &in[1]);
++        cd = (o->cd_dot) ? -1 : product_copy(&in[2], &in[3]);
++        if (o->sum_dst == reg) {        /* written last: it wins */
++            if (ab == NV2A_REG_ZERO && cd > NV2A_REG_ZERO)
++                return rgb_source(state, cd, st);
++            if (cd == NV2A_REG_ZERO && ab > NV2A_REG_ZERO)
++                return rgb_source(state, ab, st);
++            return -1;
++        }
++        if (o->cd_dst == reg)
++            return cd > NV2A_REG_ZERO ? rgb_source(state, cd, st) : -1;
++        return ab > NV2A_REG_ZERO ? rgb_source(state, ab, st) : -1;
++    }
++    return -1;      /* never written: r0 starts as t0's alpha, not a copy */
++}
++
++static int shadow_colour_stage(const NV2ACombinerState *state)
++{
++    const NV2ACombinerInput *f = state->final_input;  /* A B C D */
++    int n = state->num_stages, reg = -1;
++
++    if (n < 0)
++        n = 0;
++    if (n > NV2A_MAX_COMBINER_STAGES)
++        n = NV2A_MAX_COMBINER_STAGES;
++    if (is_zero(&f[3]) && is_one(&f[0]) && is_plain(&f[1]))
++        reg = f[1].reg;                         /* 1*B */
++    else if (is_zero(&f[3]) && is_zero(&f[0]) && is_plain(&f[2]))
++        reg = f[2].reg;                         /* (1-0)*C */
++    else if (is_zero(&f[0]) && is_zero(&f[2]) && is_plain(&f[3]))
++        reg = f[3].reg;                         /* D */
++    if (reg < 0)
++        return -1;
++    reg = rgb_source(state, reg, n);
++    if (reg >= NV2A_REG_T0 && reg <= NV2A_REG_T3 && state->shadow[reg - NV2A_REG_T0])
++        return reg - NV2A_REG_T0;
++    return -1;
++}
++
+ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
+                                  char *buf, int bufsize)
+ {
+@@ -1229,7 +1336,17 @@
+ 
+         /* result.rgb = D + lerp(C, B, A) = D + A*B + (1-A)*C */
+         EMIT("        result.rgb = saturate(fc_d + fc_a * fc_b + (1.0 - fc_a) * fc_c);\n");
++        /* The shadow test as the colour of a soft shadow: black until fully
++         * lit (shadow_colour_stage). Only with shadow_soft, so the default
++         * stays the hardware's arithmetic. RECOMP_D3D8_SHADOW_RING=1 leaves
++         * the ring in, for comparing. */
++        if (shadow_soft_amount() > 0.0 && !getenv("RECOMP_D3D8_SHADOW_RING")) {
++            int sc = shadow_colour_stage(state);
+ 
++            if (sc >= 0)
++                EMIT("        result.rgb *= step(1.0, r_t%d.x);\n", sc);
++        }
++
+         /* result.a = G.a */
+         EMIT("        result.a = ");
+         emit_mapped_input(buf, bufsize, &off, &state->final_input[6], ".a", fc_stage, fc_stage);
+@@ -1698,10 +1815,6 @@
+              * NV2APSConstants.tex_scale. */
+             cb->tex_scale[i][0] = cb->tex_scale[i][1] = 1.0f;
+             cb->tex_scale[i][2] = cb->tex_scale[i][3] = 0.0f;
+-            if (tex && d3d8_format_is_linear(format) && d3d8_base_size(tex, &w, &h) && w && h) {
+-                cb->tex_scale[i][0] = 1.0f / (float)w;
+-                cb->tex_scale[i][1] = 1.0f / (float)h;
+-            }
+             /* The host holds depth 0..1; the title's r/q is in the format's
+              * own range, as the NV2A compares. */
+             switch (format) {

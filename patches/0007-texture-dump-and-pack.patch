@@ -1,0 +1,1455 @@
+diff --git a/src/d3d/d3d8_internal.h b/src/d3d/d3d8_internal.h
+--- a/src/d3d/d3d8_internal.h
++++ b/src/d3d/d3d8_internal.h
+@@ -383,6 +383,20 @@
+ HRESULT d3d8_CreateVertexBufferImpl(UINT Length, DWORD Usage, DWORD FVF, IDirect3DVertexBuffer8 **ppVB);
+ HRESULT d3d8_CreateIndexBufferImpl(UINT Length, DWORD Usage, D3DFORMAT Format, IDirect3DIndexBuffer8 **ppIB);
+ HRESULT d3d8_CreateTextureImpl(UINT Width, UINT Height, UINT Levels, DWORD Usage, D3DFORMAT Format, IDirect3DTexture8 **ppTex);
++
++/* A texture the title knows as Width x Height whose host image is Scale
++ * times that, filled from RGBA8 levels (R, G, B, A bytes, straight alpha):
++ * a replacement from a texture pack (src/hle/hle_d3d8_texpack.c). Level i
++ * of `rgba` is max(1, Width*Scale >> i) x max(1, Height*Scale >> i), tightly
++ * packed, and `levels` of them are given (the host mip chain). It reads as an
++ * A8B8G8R8 texture -- LIN_A8B8G8R8 when Linear, so a shader still addresses
++ * it in the title's texels -- of the title's size (d3d8_base_size), with
++ * host_scale = Scale. Its system-memory copy is the title's size and empty:
++ * it is never locked and re-uploaded, and a frame capture holds no texels for
++ * it. */
++HRESULT d3d8_CreateTextureScaledRGBA(UINT Width, UINT Height, UINT Scale, BOOL Linear,
++                                     UINT Levels, const BYTE *const *rgba,
++                                     IDirect3DTexture8 **ppTex);
+ 
+ /* ================================================================
+  * Shader management (d3d8_shaders.c)
+diff --git a/src/d3d/d3d8_resources.c b/src/d3d/d3d8_resources.c
+--- a/src/d3d/d3d8_resources.c
++++ b/src/d3d/d3d8_resources.c
+@@ -1826,7 +1826,80 @@
+     *ppTex = &tex->iface;
+     return S_OK;
+ }
++
++/* A pack replacement: see d3d8_internal.h. Kept apart from
++ * d3d8_CreateTextureImpl because nothing about it follows the title's
++ * format -- the host image is RGBA8 at Scale times the title's size, its
++ * levels are the pack's and not the title's, and it is filled once here
++ * rather than through LockRect/UnlockRect, whose upload converts the title's
++ * own format at the title's size. */
++HRESULT d3d8_CreateTextureScaledRGBA(UINT Width, UINT Height, UINT Scale, BOOL Linear,
++                                     UINT Levels, const BYTE *const *rgba,
++                                     IDirect3DTexture8 **ppTex)
++{
++    D3D8Texture *tex;
++    RhiImageDesc td;
++    RhiViewDesc srvd;
++    UINT l;
++
++    if (!ppTex || !Width || !Height || !Scale || !Levels || !rgba ||
++        Width * Scale > 16384u || Height * Scale > 16384u)
++        return E_INVALIDARG;
++    tex = (D3D8Texture *)calloc(1, sizeof(*tex));
++    if (!tex) return E_OUTOFMEMORY;
++    tex->d3d8_format = Linear ? D3DFMT_LIN_A8B8G8R8 : D3DFMT_A8B8G8R8;
++    tex->host_format = RHI_FORMAT_R8G8B8A8_UNORM;
++    tex->width = Width;
++    tex->height = Height;
++    tex->levels = Levels;
++    tex->usage = 0;
++    tex->host_scale = Scale;
++    tex->pitch = d3d8_row_pitch(tex->d3d8_format, Width);
++    tex->sys_mem = (BYTE *)calloc(1, tex_total_size(tex));
++    if (!tex->sys_mem) { free(tex); return E_OUTOFMEMORY; }
+ 
++    memset(&td, 0, sizeof(td));
++    td.type = RHI_IMAGE_2D;
++    td.width = Width * Scale;
++    td.height = Height * Scale;
++    td.depth = 1;
++    td.mip_levels = Levels;
++    td.format = tex->host_format;
++    td.samples = 1;
++    td.usage = RHI_USAGE_DEFAULT;
++    td.bind = RHI_BIND_SAMPLED;
++    tex->image = rhi_image_create(&td, NULL);
++    if (!tex->image) {
++        fprintf(stderr, "D3D8: pack texture %ux%u (%ux) could not be created\n",
++                Width, Height, Scale);
++        free(tex->sys_mem);
++        free(tex);
++        return E_FAIL;
++    }
++    for (l = 0; l < Levels; l++) {
++        UINT w = (Width * Scale) >> l, h = (Height * Scale) >> l;
++        if (!w) w = 1;
++        if (!h) h = 1;
++        if (rgba[l])
++            rhi_image_update(tex->image, l, NULL, rgba[l], w * 4, w * 4 * h);
++    }
++    memset(&srvd, 0, sizeof(srvd));
++    srvd.format = tex->host_format;
++    srvd.dim = RHI_VIEW_DIM_2D;
++    srvd.mip_count = Levels;
++    tex->srv = rhi_view_create(tex->image, RHI_VIEW_SAMPLED, &srvd);
++    if (!tex->srv) {
++        rhi_image_destroy(tex->image);
++        free(tex->sys_mem);
++        free(tex);
++        return E_FAIL;
++    }
++    tex->iface.lpVtbl = &g_tex_vtbl;
++    tex->ref_count = 1;
++    *ppTex = &tex->iface;
++    return S_OK;
++}
++
+ /* ================================================================
+  * Base-texture SRV access
+  * ================================================================
+diff --git a/src/hle/CMakeLists.txt b/src/hle/CMakeLists.txt
+--- a/src/hle/CMakeLists.txt
++++ b/src/hle/CMakeLists.txt
+@@ -17,6 +17,8 @@
+     hle_d3d8.c
+     hle_d3d8_state.c
+     hle_d3d8_texture.c
++    # RECOMP_TEX_DUMP / RECOMP_TEX_PACK: texture dumps and replacement packs.
++    hle_d3d8_texpack.c
+     hle_d3d8_vertex.c
+     hle_d3d8_record.c
+     hle_d3d8_interp.c
+@@ -46,6 +48,8 @@
+     ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/imgui/imgui_widgets.cpp
+ )
+ target_include_directories(xbox_hle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/imgui)
++# stb_image (public domain), for the PNG files of a texture pack.
++target_include_directories(xbox_hle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/stb)
+ # Dear ImGui without the parts a game's menu has no use for, and without
+ # its own OS helpers (no clipboard or IME through Win32).
+ set_source_files_properties(hle_menu.cpp
+diff --git a/src/hle/hle_d3d8_texture.c b/src/hle/hle_d3d8_texture.c
+--- a/src/hle/hle_d3d8_texture.c
++++ b/src/hle/hle_d3d8_texture.c
+@@ -45,6 +45,7 @@
+ #include "d3d8_xbox.h"
+ #include "d3d8_internal.h"
+ #include "hle_d3d8_record.h"
++#include "hle_d3d8_texpack.h"
+ 
+ /* Reads a RECOMP_* switch; see xbox_memory_layout.h. Declared here rather than
+  * including the kernel header, which this file otherwise has no need of. */
+@@ -101,6 +102,14 @@
+      * entry uploaded from guest texels, which can be rebuilt from them, and
+      * 0 for everything the host drew (render targets, the frame buffer). */
+     uint32_t           bytes;
++    /* RECOMP_TEX_PACK: the host texture is the pack's (hd_bytes in it), not
++     * one built from the guest's texels; see hle_d3d8_texpack.c. dyn: the
++     * texels were rewritten twice within a few seconds (a movie, an animated
++     * texture), so from then on they are neither dumped nor replaced;
++     * last_change is the swap of the last rewrite. */
++    int                hd, dyn;
++    uint32_t           hd_bytes;
++    unsigned long      last_change;
+ } texture_entry;
+ 
+ static texture_entry g_textures[TEXTURE_CACHE];
+@@ -590,10 +599,13 @@
+ }
+ 
+ /* Releases an entry's host texture and empties the slot. */
++static void set_hd(texture_entry *e, int hd, uint32_t bytes);
++
+ static void entry_release(texture_entry *e)
+ {
+     if (e->host)
+         host_ReleaseTexture(e->host);
++    set_hd(e, 0, 0);
+     g_tex_bytes -= e->bytes;
+     memset(e, 0, sizeof *e);
+     g_tex_gen++;
+@@ -690,8 +702,173 @@
+         g_evict_full++;
+     entry_release(victim);
+     return victim;
++}
++
++/* ------------------------------------------------------------------------
++ * RECOMP_TEX_DUMP and RECOMP_TEX_PACK (hle_d3d8_texpack.c).
++ *
++ * Every point where a host texture is made or remade from guest texels asks
++ * texpack_for: a new texture (host_texture), one whose texels changed
++ * (entry_reupload), and a P8 texture baked through a palette (bake), since a
++ * P8 key includes the palette. The pack's texture then becomes the entry's
++ * host texture, and the entry is marked hd so that nothing uploads guest
++ * texels into it: a change of texels remakes it (another pack texture, or
++ * the plain one). Render targets and the frame buffer never come here.
++ *
++ * The cache still counts an hd entry at the title's bytes, so its budget and
++ * evictions behave as they do without a pack; what the pack's textures hold
++ * is counted apart (g_hd_bytes, in the five-second report). A replaced host
++ * texture can still be named by this frame's recorded calls (frame
++ * interpolation draws them again), so it is released a few frames later
++ * rather than at once. */
++static uint32_t      g_cur_stage;       /* the stage host_texture is binding */
++static uint64_t      g_hd_bytes;
++static unsigned long g_hd_entries;
++
++#define GRAVE_MAX 256
++static struct { IDirect3DTexture8 *tex; unsigned long swap; } g_grave[GRAVE_MAX];
++static int g_grave_n;
++
++static void grave_add(IDirect3DTexture8 *t)
++{
++    if (!t)
++        return;
++    if (g_grave_n == GRAVE_MAX) {
++        host_ReleaseTexture(g_grave[0].tex);
++        memmove(&g_grave[0], &g_grave[1], (GRAVE_MAX - 1) * sizeof g_grave[0]);
++        g_grave_n--;
++    }
++    g_grave[g_grave_n].tex = t;
++    g_grave[g_grave_n].swap = hle_d3d8_shadow_swaps();
++    g_grave_n++;
+ }
+ 
++static void grave_flush(unsigned long now)
++{
++    int i, k = 0;
++    for (i = 0; i < g_grave_n; i++) {
++        if (now - g_grave[i].swap >= 3)
++            host_ReleaseTexture(g_grave[i].tex);
++        else
++            g_grave[k++] = g_grave[i];
++    }
++    g_grave_n = k;
++}
++
++static int texpack_any(void)
++{
++    static int on = -1;
++    if (on < 0)
++        on = texpack_dump_on() || texpack_pack_on();
++    return on;
++}
++
++/* Give an entry another host texture, moving any stage that held the old
++ * one onto it. */
++static void swap_host(IDirect3DDevice8 *dev, texture_entry *e, IDirect3DTexture8 *nh)
++{
++    IDirect3DTexture8 *old = e->host;
++    int s;
++
++    e->host = nh;
++    for (s = 0; s < MAX_STAGES; s++)
++        if (old && g_bound[s] == old) {
++            g_bound[s] = nh;
++            if (dev)
++                host_SetTexture(dev, (DWORD)s, (IDirect3DBaseTexture8 *)nh);
++        }
++    grave_add(old);
++}
++
++static void set_hd(texture_entry *e, int hd, uint32_t bytes)
++{
++    if (e->hd) {
++        g_hd_bytes -= e->hd_bytes;
++        g_hd_entries--;
++    }
++    e->hd = hd;
++    e->hd_bytes = hd ? bytes : 0;
++    if (hd) {
++        g_hd_bytes += bytes;
++        g_hd_entries++;
++    }
++}
++
++/* Dump this content (once per key) and return the pack's texture for it, or
++ * NULL. pal_phys is the palette a P8 texture is being baked with. */
++static IDirect3DTexture8 *texpack_for(texture_entry *e, const texture_layout *t,
++                                      uint32_t pal_phys, uint32_t stage, uint32_t *hd_bytes)
++{
++    texpack_src s;
++    char key[TEXPACK_KEY_MAX];
++    uint32_t max_index = 0, pal_hash = 0;
++    uint64_t texel_hash;
++    int p8 = t->fmt == XFMT_P8;
++
++    if (!texpack_any() || e->dyn || e->rendered || e->framebuffer || !texpack_format_ok(t->fmt))
++        return NULL;
++    s.fmt = t->fmt;
++    s.width = t->width;
++    s.height = t->height;
++    s.levels = t->levels;
++    s.guest_pitch = t->guest_pitch;
++    s.linear = t->linear;
++    s.phys = t->phys;
++    texel_hash = texpack_texel_hash(&s, &max_index);
++    if (p8)
++        pal_hash = texpack_palette_hash(pal_phys, max_index);
++    texpack_make_key(key, sizeof key, &s, texel_hash, p8, pal_hash);
++    texpack_dump(key, &s, pal_phys, texel_hash, pal_hash, stage, hle_d3d8_shadow_swaps());
++    return texpack_load(key, &s, hd_bytes);
++}
++
++/* The plain host texture for an entry's guest texels, unfilled. */
++static IDirect3DTexture8 *plain_texture(IDirect3DDevice8 *dev, const texture_layout *t)
++{
++    IDirect3DTexture8 *h = NULL;
++    if (FAILED(host_CreateTexture(dev, t->width, t->height, t->levels, 0,
++                                  (D3DFORMAT)t->fmt, D3DPOOL_MANAGED, &h)))
++        return NULL;
++    return h;
++}
++
++/* The entry's texels changed: upload them, or -- with a pack -- remake the
++ * host texture for the new content. */
++static void entry_reupload(IDirect3DDevice8 *dev, texture_entry *e, const texture_layout *t)
++{
++    unsigned long now = hle_d3d8_shadow_swaps();
++    IDirect3DTexture8 *hd = NULL;
++    uint32_t bytes = 0;
++
++    if (texpack_any()) {
++        /* Rewritten twice within 120 frames: animated, not a new asset. */
++        if (e->last_change && now - e->last_change < 120 && !e->dyn) {
++            e->dyn = 1;
++            fprintf(stderr, "[TEXPACK] texture 0x%08X (%ux%u, format 0x%02X) changes from "
++                    "frame to frame; it is no longer dumped or replaced\n", e->va, t->width,
++                    t->height, t->fmt);
++        }
++        e->last_change = now ? now : 1;
++        if (t->fmt != XFMT_P8)
++            hd = texpack_for(e, t, 0, g_cur_stage, &bytes);
++        if (hd) {
++            swap_host(dev, e, hd);
++            set_hd(e, 1, bytes);
++            e->pal_sum = 0;
++            return;
++        }
++        if (e->hd) {
++            IDirect3DTexture8 *plain = dev ? plain_texture(dev, t) : NULL;
++            if (!plain)
++                return;          /* keep drawing the pack's until a host texture can be made */
++            swap_host(dev, e, plain);
++            set_hd(e, 0, 0);
++        }
++    }
++    upload(e->host, t);
++    e->pal_sum = 0;     /* baked through whichever palette */
++}
++
+ /* A texture whose texels are the frame buffer: created as a render target so
+  * the host can draw the finished frame into it, refreshed once per frame, and
+  * never uploaded from guest memory. */
+@@ -1006,8 +1183,12 @@
+                 if (changed || (refresh && !same_frame)) {
+                     if (same_frame && changed)
+                         g_midframe_changes++;
+-                    upload(e->host, &t);
+-                    e->pal_sum = 0;     /* baked through whichever palette */
++                    if (changed)
++                        entry_reupload(dev, e, &t);
++                    else if (!e->hd) {
++                        upload(e->host, &t);
++                        e->pal_sum = 0;     /* baked through whichever palette */
++                    }
+                     g_reuploads++;
+                 }
+             }
+@@ -1029,9 +1210,22 @@
+     e = cache_slot(dev, now);
+     if (!e)
+         return NULL;
+-    if (FAILED(host_CreateTexture(dev, t.width, t.height, t.levels, 0,
+-                                  (D3DFORMAT)t.fmt, D3DPOOL_MANAGED, &e->host)) ||
+-        !e->host) {
++    /* A texture pack's version of it (not P8: its key needs the palette it
++     * is drawn with, so bake asks). Dumped here either way. */
++    {
++        IDirect3DTexture8 *hd = NULL;
++        uint32_t hd_bytes = 0;
++        if (t.fmt != XFMT_P8)
++            hd = texpack_for(e, &t, 0, g_cur_stage, &hd_bytes);
++        if (hd) {
++            e->host = hd;
++            set_hd(e, 1, hd_bytes);
++        }
++    }
++    if (!e->host &&
++        (FAILED(host_CreateTexture(dev, t.width, t.height, t.levels, 0,
++                                   (D3DFORMAT)t.fmt, D3DPOOL_MANAGED, &e->host)) ||
++         !e->host)) {
+         memset(e, 0, sizeof *e);
+         g_skip_create++;
+         return NULL;
+@@ -1050,7 +1244,8 @@
+     e->checked_swap = e->used_swap = now;
+     e->p8 = t.fmt == XFMT_P8;
+     e->pal_sum = 0;
+-    upload(e->host, &t);
++    if (!e->hd)
++        upload(e->host, &t);
+     g_uploads++;
+     entry_count(e, &t);
+     enforce_budget(now);         /* this one was used now, so it stays */
+@@ -1095,6 +1290,26 @@
+ static void bake(IDirect3DDevice8 *dev, uint32_t stage, texture_entry *e,
+                  const texture_layout *t, uint32_t sum)
+ {
++    /* With a pack, the texels and this palette are a key of their own: the
++     * pack's texture replaces the baked one, and a bake for content the
++     * pack does not have puts a plain P8 texture back. */
++    if (texpack_any()) {
++        uint32_t hd_bytes = 0;
++        IDirect3DTexture8 *hd = texpack_for(e, t, g_pal_data[stage], stage, &hd_bytes);
++        if (hd) {
++            swap_host(dev, e, hd);
++            set_hd(e, 1, hd_bytes);
++            e->pal_sum = sum;
++            return;
++        }
++        if (e->hd) {
++            IDirect3DTexture8 *plain = plain_texture(dev, t);
++            if (!plain)
++                return;
++            swap_host(dev, e, plain);
++            set_hd(e, 0, 0);
++        }
++    }
+     host_stage_palette(dev, stage, sum);
+     d3d8_base_set_palette((IDirect3DBaseTexture8 *)e->host, stage);
+     upload(e->host, t);
+@@ -1211,6 +1426,7 @@
+      * used a second time, for a count, and was a fifth of Outrun 2's main
+      * thread in a race; so it is asked for, not paid for by default. */
+     age_out(now);
++    grave_flush(now);
+     if (on < 0)
+         on = xbox_EnvSwitch("RECOMP_HLE_D3D8_TEX_AFTER_DRAW", 0);
+     if (!on)
+@@ -1234,7 +1450,7 @@
+  * Payne binds its Bink movie texture once and has the decoder rewrite it
+  * every frame, so the host drew the first, empty picture for the whole movie
+  * and every movie was black. Once a frame, as for a texture bound anew. */
+-static void refresh_bound(uint32_t s)
++static void refresh_bound(IDirect3DDevice8 *dev, uint32_t s)
+ {
+     texture_entry *e = g_bound_entry[s];
+     unsigned long now = hle_d3d8_shadow_swaps();
+@@ -1246,8 +1462,8 @@
+     e->checked_swap = now;
+     e->used_swap = now;
+     if (read_layout(e->va, &t) && texels_changed(e, &t, now)) {
+-        upload(e->host, &t);
+-        e->pal_sum = 0;     /* baked through whichever palette */
++        g_cur_stage = s;
++        entry_reupload(dev, e, &t);
+         g_reuploads++;
+         g_held_refreshes++;
+     }
+@@ -1262,7 +1478,7 @@
+     if (!dev)
+         return;
+     for (s = 0; s < MAX_STAGES; s++) {
+-        refresh_bound(s);
++        refresh_bound(dev, s);
+         sync_palette(dev, s);
+     }
+ }
+@@ -1822,6 +2038,12 @@
+         if (g_held_refreshes)
+             fprintf(stderr, "[HLE-D3D8] shadow textures: %lu re-uploaded at a draw, still "
+                     "bound from an earlier frame\n", g_held_refreshes);
++        if (texpack_any()) {
++            fprintf(stderr, "[HLE-D3D8] texture pack: %lu entries drawn from the pack, "
++                    "%.1f MB of host images\n", g_hd_entries,
++                    (double)g_hd_bytes / (1024.0 * 1024.0));
++            texpack_report();
++        }
+         if (g_pal_variants || g_pal_switches || g_pal_first)
+             fprintf(stderr, "[HLE-D3D8] shadow palettes: %lu baked after upload, "
+                     "%lu more made for another palette, %lu draws switched to "
+@@ -2136,6 +2358,7 @@
+                 report();
+                 return;
+             }
++            g_cur_stage = stage;
+             host = host_texture(dev, texture);
+         }
+         hle_d3d8_note_stage_texels(stage, texture ? obj_field(texture, 4) & 0x0FFFFFFFu : 0u);
+diff --git a/src/hle/hle_d3d8_texpack.h b/src/hle/hle_d3d8_texpack.h
+new file mode 100644
+--- /dev/null
++++ b/src/hle/hle_d3d8_texpack.h
+@@ -0,0 +1,73 @@
++/*
++ * hle_d3d8_texpack.h -- texture dumping and replacement packs for the shadow
++ * renderer's texture cache (hle_d3d8_texture.c).
++ *
++ *   RECOMP_TEX_DUMP=<dir>  every texture the title binds and the host mirrors
++ *                          from guest memory is written once to <dir> as
++ *                          <key>.png (its top level, palette expanded,
++ *                          straight alpha), with a line in <dir>/index.csv.
++ *   RECOMP_TEX_PACK=<dir>  a texture whose <key>.png is in <dir> (or any
++ *                          folder under it) is drawn from that file instead:
++ *                          any whole multiple of the title's size, mip chain
++ *                          generated here, the title still seeing its own
++ *                          size (D3D8Texture.host_scale).
++ *
++ * The key is content only -- format, size and a hash of the level-0 texels,
++ * plus for P8 a hash of the palette entries those texels use -- so it is the
++ * same in every run whatever the load order or guest address. See
++ * docs/agents/textures-runtime.md in the port for the full definition.
++ */
++#ifndef HLE_D3D8_TEXPACK_H
++#define HLE_D3D8_TEXPACK_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* What the cache knows of a texture's level 0 (texture_layout's fields). */
++typedef struct {
++    uint32_t fmt, width, height, levels, guest_pitch;
++    int      linear;
++    uint32_t phys;              /* level 0 at guest 0x80000000 + phys */
++} texpack_src;
++
++#define TEXPACK_KEY_MAX 64
++
++/* Whether either switch is set (read once). */
++int texpack_dump_on(void);
++int texpack_pack_on(void);
++
++/* Whether this format can be dumped and replaced: the formats whose host
++ * image is plain colour (8888, 565, 1555, 4444, the luminance formats, P8,
++ * DXT1/3/5). Not depth, bump, float, YUV or the two-channel formats. */
++int texpack_format_ok(uint32_t fmt);
++
++/* The texel half of the key: FNV-1a 64 over level 0 as the guest stores it
++ * (swizzled order, or each linear row without its padding). For P8,
++ * *max_index is the largest index level 0 uses. */
++uint64_t texpack_texel_hash(const texpack_src *s, uint32_t *max_index);
++
++/* The palette half: FNV-1a 32 over entries 0..max_index of the palette at
++ * physical pal_phys (0: the device's grey ramp). */
++uint32_t texpack_palette_hash(uint32_t pal_phys, uint32_t max_index);
++
++/* "<fmt>_<w>x<h>_<texel hash>" or, for P8, "..._<palette hash>". */
++void texpack_make_key(char *key, size_t n, const texpack_src *s, uint64_t texel_hash,
++                      int p8, uint32_t palette_hash);
++
++/* Write <key>.png and its index line, once per key (across runs too: a key
++ * already in the folder is skipped). pal_phys is the P8 palette. */
++void texpack_dump(const char *key, const texpack_src *s, uint32_t pal_phys,
++                  uint64_t texel_hash, uint32_t palette_hash, uint32_t stage,
++                  unsigned long swap);
++
++/* The pack's texture for this key, made at its multiple of the title's
++ * size, or NULL (not in the pack, or the file is unusable: said once).
++ * *hd_bytes is what the host image holds. */
++struct IDirect3DTexture8;
++struct IDirect3DTexture8 *texpack_load(const char *key, const texpack_src *s,
++                                       uint32_t *hd_bytes);
++
++/* Counters for the cache's five-second report line. */
++void texpack_report(void);
++
++#endif
+diff --git a/src/hle/hle_d3d8_texpack.c b/src/hle/hle_d3d8_texpack.c
+new file mode 100644
+--- /dev/null
++++ b/src/hle/hle_d3d8_texpack.c
+@@ -0,0 +1,893 @@
++/*
++ * hle_d3d8_texpack.c -- RECOMP_TEX_DUMP and RECOMP_TEX_PACK; see the header.
++ *
++ * Both work on what hle_d3d8_texture.c's cache reads from guest memory, at
++ * the moments it makes or remakes a host texture: a texture's first upload,
++ * an upload after its texels changed, and -- for P8, whose colours depend on
++ * the stage's palette -- each bake through a palette. Nothing here runs when
++ * neither switch is set.
++ *
++ * The dump is the top level only, decoded to RGBA8 the way the host samples
++ * it (the same unswizzle, conversion and palette expansion the upload does),
++ * written as a PNG with stored (uncompressed) deflate blocks: lossless, read
++ * by every image tool, and no compression library needed in the runtime.
++ *
++ * A pack file is read with stb_image (third_party/stb, public domain), so any
++ * PNG an editor writes is accepted -- 8 or 16 bits, grey, palette, RGB or
++ * RGBA. The mip chain is made here, a 2x2 box per level with the colour
++ * weighted by alpha so cut-out edges do not darken, down to 1x1.
++ */
++#include "platform/xbox_winnt.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#ifdef _WIN32
++#include <direct.h>
++#else
++#include <dirent.h>
++#include <unistd.h>
++#endif
++#include "hle.h"
++
++#include "d3d8_xbox.h"
++#include "d3d8_internal.h"
++#include "d3d8_swizzle.h"
++#include "hle_d3d8_texpack.h"
++
++#define STB_IMAGE_STATIC
++#define STB_IMAGE_IMPLEMENTATION
++#define STBI_ONLY_PNG
++
++#if defined(__clang__) || defined(__GNUC__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wunused-function"
++#pragma GCC diagnostic ignored "-Wsign-compare"
++#endif
++#include "stb_image.h"
++#if defined(__clang__) || defined(__GNUC__)
++#pragma GCC diagnostic pop
++#endif
++
++#define CONTIG_BASE 0x80000000u
++
++/* ---------------------------------------------------------------- switches */
++
++static const char *dump_dir(void)
++{
++    static int read;
++    static const char *dir;
++    if (!read) {
++        const char *v = getenv("RECOMP_TEX_DUMP");
++        read = 1;
++        dir = v && *v ? v : NULL;
++    }
++    return dir;
++}
++
++static const char *pack_dir(void)
++{
++    static int read;
++    static const char *dir;
++    if (!read) {
++        const char *v = getenv("RECOMP_TEX_PACK");
++        read = 1;
++        dir = v && *v ? v : NULL;
++    }
++    return dir;
++}
++
++int texpack_dump_on(void) { return dump_dir() != NULL; }
++int texpack_pack_on(void) { return pack_dir() != NULL; }
++
++static unsigned long g_dumped, g_dump_seen, g_dump_failed;
++static unsigned long g_pack_hits, g_pack_misses, g_pack_bad;
++static unsigned long long g_pack_bytes;
++static double g_pack_ms;
++
++int texpack_format_ok(uint32_t fmt)
++{
++    switch (fmt) {
++    case D3DFMT_A8R8G8B8: case D3DFMT_LIN_A8R8G8B8:
++    case D3DFMT_X8R8G8B8: case D3DFMT_LIN_X8R8G8B8:
++    case D3DFMT_A8B8G8R8: case D3DFMT_LIN_A8B8G8R8:
++    case D3DFMT_R8G8B8A8: case D3DFMT_LIN_R8G8B8A8:
++    case D3DFMT_B8G8R8A8: case D3DFMT_LIN_B8G8R8A8:
++    case D3DFMT_R5G6B5:   case D3DFMT_LIN_R5G6B5:
++    case D3DFMT_A1R5G5B5: case D3DFMT_LIN_A1R5G5B5:
++    case D3DFMT_X1R5G5B5: case D3DFMT_LIN_X1R5G5B5:
++    case D3DFMT_A4R4G4B4: case D3DFMT_LIN_A4R4G4B4:
++    case D3DFMT_R5G5B5A1: case D3DFMT_LIN_R5G5B5A1:
++    case D3DFMT_R4G4B4A4: case D3DFMT_LIN_R4G4B4A4:
++    case D3DFMT_L8:       case D3DFMT_LIN_L8:
++    case D3DFMT_AL8:      case D3DFMT_LIN_AL8:
++    case D3DFMT_A8L8:     case D3DFMT_LIN_A8L8:
++    case D3DFMT_P8:
++    case D3DFMT_DXT1: case D3DFMT_DXT3: case D3DFMT_DXT5:
++        return 1;
++    default:
++        return 0;
++    }
++}
++
++/* Formats the host samples with alpha 1 whatever the texels hold: a pack
++ * file's alpha is ignored for them, so a replacement cannot make an opaque
++ * texture see-through by accident. */
++static int alpha_is_one(uint32_t fmt)
++{
++    RhiFormat h = d3d8_to_dxgi_format((D3DFORMAT)fmt);
++    return h == RHI_FORMAT_B8G8R8X8_UNORM || h == RHI_FORMAT_B5G6R5_UNORM ||
++           fmt == D3DFMT_L8 || fmt == D3DFMT_LIN_L8;
++}
++
++static const char *format_name(uint32_t fmt)
++{
++    switch (fmt) {
++    case D3DFMT_A8R8G8B8: return "A8R8G8B8";   case D3DFMT_LIN_A8R8G8B8: return "LIN_A8R8G8B8";
++    case D3DFMT_X8R8G8B8: return "X8R8G8B8";   case D3DFMT_LIN_X8R8G8B8: return "LIN_X8R8G8B8";
++    case D3DFMT_A8B8G8R8: return "A8B8G8R8";   case D3DFMT_LIN_A8B8G8R8: return "LIN_A8B8G8R8";
++    case D3DFMT_R8G8B8A8: return "R8G8B8A8";   case D3DFMT_LIN_R8G8B8A8: return "LIN_R8G8B8A8";
++    case D3DFMT_B8G8R8A8: return "B8G8R8A8";   case D3DFMT_LIN_B8G8R8A8: return "LIN_B8G8R8A8";
++    case D3DFMT_R5G6B5:   return "R5G6B5";     case D3DFMT_LIN_R5G6B5:   return "LIN_R5G6B5";
++    case D3DFMT_A1R5G5B5: return "A1R5G5B5";   case D3DFMT_LIN_A1R5G5B5: return "LIN_A1R5G5B5";
++    case D3DFMT_X1R5G5B5: return "X1R5G5B5";   case D3DFMT_LIN_X1R5G5B5: return "LIN_X1R5G5B5";
++    case D3DFMT_A4R4G4B4: return "A4R4G4B4";   case D3DFMT_LIN_A4R4G4B4: return "LIN_A4R4G4B4";
++    case D3DFMT_R5G5B5A1: return "R5G5B5A1";   case D3DFMT_LIN_R5G5B5A1: return "LIN_R5G5B5A1";
++    case D3DFMT_R4G4B4A4: return "R4G4B4A4";   case D3DFMT_LIN_R4G4B4A4: return "LIN_R4G4B4A4";
++    case D3DFMT_L8:       return "L8";         case D3DFMT_LIN_L8:       return "LIN_L8";
++    case D3DFMT_AL8:      return "AL8";        case D3DFMT_LIN_AL8:      return "LIN_AL8";
++    case D3DFMT_A8L8:     return "A8L8";       case D3DFMT_LIN_A8L8:     return "LIN_A8L8";
++    case D3DFMT_P8:       return "P8";
++    case D3DFMT_DXT1:     return "DXT1";
++    case D3DFMT_DXT3:     return "DXT3";
++    case D3DFMT_DXT5:     return "DXT5";
++    default:              return "other";
++    }
++}
++
++/* ---------------------------------------------------------------- the key */
++
++#define FNV64_OFFSET 0xCBF29CE484222325ull
++#define FNV64_PRIME  0x100000001B3ull
++#define FNV32_OFFSET 2166136261u
++#define FNV32_PRIME  16777619u
++
++static const uint8_t *level0(const texpack_src *s)
++{
++    return (const uint8_t *)HLE_PTR(CONTIG_BASE + s->phys);
++}
++
++uint64_t texpack_texel_hash(const texpack_src *s, uint32_t *max_index)
++{
++    const uint8_t *p = level0(s);
++    uint32_t row = d3d8_row_pitch((D3DFORMAT)s->fmt, s->width);
++    uint32_t rows = d3d8_format_is_compressed((D3DFORMAT)s->fmt) ? (s->height + 3) / 4
++                                                                  : s->height;
++    uint32_t stride = s->linear ? s->guest_pitch : row, y, x, mx = 0;
++    uint64_t h = FNV64_OFFSET;
++    int p8 = s->fmt == D3DFMT_P8;
++
++    for (y = 0; y < rows; y++) {
++        const uint8_t *r = p + (size_t)y * stride;
++        for (x = 0; x < row; x++) {
++            h = (h ^ r[x]) * FNV64_PRIME;
++            if (p8 && r[x] > mx)
++                mx = r[x];
++        }
++    }
++    if (max_index)
++        *max_index = mx;
++    return h;
++}
++
++/* The grey ramp a stage has with no palette set (d3d8_device.c's default):
++ * entry i is 0xFF000000 | i * 0x010101. */
++static uint32_t grey_entry(uint32_t i)
++{
++    return 0xFF000000u | (i * 0x010101u);
++}
++
++uint32_t texpack_palette_hash(uint32_t pal_phys, uint32_t max_index)
++{
++    uint32_t h = FNV32_OFFSET, i, k;
++    const uint8_t *p = pal_phys ? (const uint8_t *)HLE_PTR(CONTIG_BASE + pal_phys) : NULL;
++
++    if (max_index > 255)
++        max_index = 255;
++    for (i = 0; i <= max_index; i++) {
++        uint8_t b[4];
++        if (p) {
++            memcpy(b, p + i * 4u, 4);
++        } else {
++            uint32_t e = grey_entry(i);
++            memcpy(b, &e, 4);   /* little-endian, as guest memory holds it */
++        }
++        for (k = 0; k < 4; k++)
++            h = (h ^ b[k]) * FNV32_PRIME;
++    }
++    return h;
++}
++
++void texpack_make_key(char *key, size_t n, const texpack_src *s, uint64_t texel_hash,
++                      int p8, uint32_t palette_hash)
++{
++    if (p8)
++        snprintf(key, n, "%02x_%ux%u_%016llx_%08x", s->fmt, s->width, s->height,
++                 (unsigned long long)texel_hash, palette_hash);
++    else
++        snprintf(key, n, "%02x_%ux%u_%016llx", s->fmt, s->width, s->height,
++                 (unsigned long long)texel_hash);
++}
++
++/* ---------------------------------------------------- level 0 as RGBA8 */
++
++/* Level 0 decoded to R, G, B, A bytes as the host would sample it, or NULL
++ * for a format this does not decode. */
++static uint8_t *decode_level0(const texpack_src *s, uint32_t pal_phys)
++{
++    uint32_t w = s->width, h = s->height, x, y;
++    const uint8_t *src = level0(s);
++    uint8_t *out;
++
++    if (!texpack_format_ok(s->fmt))
++        return NULL;
++    out = (uint8_t *)malloc((size_t)w * h * 4);
++    if (!out)
++        return NULL;
++
++    if (d3d8_format_is_compressed((D3DFORMAT)s->fmt)) {
++        for (y = 0; y < h; y++)
++            for (x = 0; x < w; x++) {
++                uint32_t argb = 0;
++                uint8_t *d = out + ((size_t)y * w + x) * 4;
++                d3d8_dxt_decode_texel(src, s->fmt, x, y, w, &argb);
++                d[0] = (uint8_t)(argb >> 16);
++                d[1] = (uint8_t)(argb >> 8);
++                d[2] = (uint8_t)argb;
++                d[3] = (uint8_t)(argb >> 24);
++            }
++        return out;
++    }
++
++    {
++        uint32_t bpp = d3d8_format_bpp((D3DFORMAT)s->fmt) / 8;
++        uint8_t *lin = (uint8_t *)malloc((size_t)w * h * bpp);
++        uint8_t *conv = NULL;
++        const uint8_t *px;
++        RhiFormat hf;
++
++        if (!lin || !bpp || bpp > 4) {
++            free(lin);
++            free(out);
++            return NULL;
++        }
++        if (s->linear) {
++            for (y = 0; y < h; y++)
++                memcpy(lin + (size_t)y * w * bpp, src + (size_t)y * s->guest_pitch,
++                       (size_t)w * bpp);
++        } else {
++            xbox_unswizzle_rect(lin, src, w, h, bpp);
++        }
++
++        if (s->fmt == D3DFMT_P8) {
++            const uint8_t *pal = pal_phys ? (const uint8_t *)HLE_PTR(CONTIG_BASE + pal_phys)
++                                          : NULL;
++            for (y = 0; y < (size_t)w * h; y++) {
++                uint32_t i = lin[y], e;
++                uint8_t *d = out + (size_t)y * 4;
++                if (pal)
++                    memcpy(&e, pal + i * 4u, 4);
++                else
++                    e = grey_entry(i);
++                d[0] = (uint8_t)(e >> 16);
++                d[1] = (uint8_t)(e >> 8);
++                d[2] = (uint8_t)e;
++                d[3] = (uint8_t)(e >> 24);
++            }
++            free(lin);
++            return out;
++        }
++
++        px = lin;
++        if (d3d8_format_has_conversion((D3DFORMAT)s->fmt)) {
++            conv = (uint8_t *)malloc((size_t)w * h * (d3d8_upload_bpp((D3DFORMAT)s->fmt) / 8));
++            if (!conv) {
++                free(lin);
++                free(out);
++                return NULL;
++            }
++            d3d8_convert_linear_pixels((D3DFORMAT)s->fmt, w, h, lin, conv, 0);
++            px = conv;
++        }
++        hf = d3d8_to_dxgi_format((D3DFORMAT)s->fmt);
++        for (y = 0; y < (size_t)w * h; y++) {
++            uint8_t *d = out + (size_t)y * 4;
++            switch (hf) {
++            case RHI_FORMAT_B8G8R8A8_UNORM:
++            case RHI_FORMAT_B8G8R8X8_UNORM: {
++                const uint8_t *q = px + (size_t)y * 4;
++                d[0] = q[2]; d[1] = q[1]; d[2] = q[0];
++                d[3] = hf == RHI_FORMAT_B8G8R8X8_UNORM ? 0xFF : q[3];
++                break;
++            }
++            case RHI_FORMAT_R8G8B8A8_UNORM:
++                memcpy(d, px + (size_t)y * 4, 4);
++                break;
++            case RHI_FORMAT_B5G6R5_UNORM: {
++                uint16_t v;
++                memcpy(&v, px + (size_t)y * 2, 2);
++                d[0] = (uint8_t)d3d8_expand_channel((v >> 11) & 31u, 5);
++                d[1] = (uint8_t)d3d8_expand_channel((v >> 5) & 63u, 6);
++                d[2] = (uint8_t)d3d8_expand_channel(v & 31u, 5);
++                d[3] = 0xFF;
++                break;
++            }
++            case RHI_FORMAT_B5G5R5A1_UNORM: {
++                uint16_t v;
++                memcpy(&v, px + (size_t)y * 2, 2);
++                d[0] = (uint8_t)d3d8_expand_channel((v >> 10) & 31u, 5);
++                d[1] = (uint8_t)d3d8_expand_channel((v >> 5) & 31u, 5);
++                d[2] = (uint8_t)d3d8_expand_channel(v & 31u, 5);
++                d[3] = (v & 0x8000u) ? 0xFF : 0;
++                break;
++            }
++            case RHI_FORMAT_B4G4R4A4_UNORM: {
++                uint16_t v;
++                memcpy(&v, px + (size_t)y * 2, 2);
++                d[0] = (uint8_t)(((v >> 8) & 15u) * 17u);
++                d[1] = (uint8_t)(((v >> 4) & 15u) * 17u);
++                d[2] = (uint8_t)((v & 15u) * 17u);
++                d[3] = (uint8_t)(((v >> 12) & 15u) * 17u);
++                break;
++            }
++            default:
++                free(lin);
++                free(conv);
++                free(out);
++                return NULL;
++            }
++        }
++        free(lin);
++        free(conv);
++        return out;
++    }
++}
++
++/* ---------------------------------------------------------- PNG writing */
++
++static uint32_t g_crc_table[256];
++
++static uint32_t crc32_update(uint32_t c, const uint8_t *p, size_t n)
++{
++    size_t i;
++    if (!g_crc_table[1]) {
++        uint32_t k, b;
++        for (k = 0; k < 256; k++) {
++            uint32_t v = k;
++            for (b = 0; b < 8; b++)
++                v = (v & 1u) ? 0xEDB88320u ^ (v >> 1) : v >> 1;
++            g_crc_table[k] = v;
++        }
++    }
++    for (i = 0; i < n; i++)
++        c = g_crc_table[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
++    return c;
++}
++
++static void put_be32(uint8_t *p, uint32_t v)
++{
++    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
++    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
++}
++
++static int write_chunk(FILE *f, const char *type, const uint8_t *data, uint32_t n)
++{
++    uint8_t hdr[8];
++    uint32_t c;
++
++    put_be32(hdr, n);
++    memcpy(hdr + 4, type, 4);
++    c = crc32_update(0xFFFFFFFFu, hdr + 4, 4);
++    c = crc32_update(c, data, n) ^ 0xFFFFFFFFu;
++    if (fwrite(hdr, 1, 8, f) != 8 || (n && fwrite(data, 1, n, f) != n))
++        return 0;
++    put_be32(hdr, c);
++    return fwrite(hdr, 1, 4, f) == 4;
++}
++
++/* An RGBA8 PNG, every row filter 0, the zlib stream in stored blocks. */
++static int write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h)
++{
++    size_t row = 1 + (size_t)w * 4, raw_n = (size_t)h * row;
++    size_t z_n = 2 + raw_n + (raw_n / 65535 + 1) * 5 + 4, at = 0, off, i;
++    uint8_t *raw = (uint8_t *)malloc(raw_n), *z = (uint8_t *)malloc(z_n), ihdr[13];
++    uint32_t a = 1, b = 0, y;
++    FILE *f;
++    int ok;
++    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
++
++    if (!raw || !z) {
++        free(raw);
++        free(z);
++        return 0;
++    }
++    for (y = 0; y < h; y++) {
++        raw[(size_t)y * row] = 0;                       /* filter: none */
++        memcpy(raw + (size_t)y * row + 1, rgba + (size_t)y * w * 4, (size_t)w * 4);
++    }
++    for (i = 0; i < raw_n; i++) {                       /* Adler-32 */
++        a += raw[i];
++        if (a >= 65521u) a -= 65521u;
++        b += a;
++        if (b >= 65521u) b -= 65521u;
++    }
++    z[at++] = 0x78;                                     /* deflate, 32K window */
++    z[at++] = 0x01;
++    for (off = 0; off < raw_n || raw_n == 0; ) {
++        size_t len = raw_n - off > 65535 ? 65535 : raw_n - off;
++        z[at++] = (uint8_t)(off + len == raw_n ? 1 : 0); /* BFINAL, stored */
++        z[at++] = (uint8_t)(len & 0xFF);
++        z[at++] = (uint8_t)(len >> 8);
++        z[at++] = (uint8_t)(~len & 0xFF);
++        z[at++] = (uint8_t)((~len >> 8) & 0xFF);
++        memcpy(z + at, raw + off, len);
++        at += len;
++        off += len;
++        if (raw_n == 0)
++            break;
++    }
++    put_be32(z + at, (b << 16) | a);
++    at += 4;
++    free(raw);
++
++    f = fopen(path, "wb");
++    if (!f) {
++        free(z);
++        return 0;
++    }
++    put_be32(ihdr, w);
++    put_be32(ihdr + 4, h);
++    ihdr[8] = 8;        /* bit depth */
++    ihdr[9] = 6;        /* RGBA */
++    ihdr[10] = ihdr[11] = ihdr[12] = 0;
++    ok = fwrite(sig, 1, 8, f) == 8 && write_chunk(f, "IHDR", ihdr, 13) &&
++         write_chunk(f, "IDAT", z, (uint32_t)at) && write_chunk(f, "IEND", NULL, 0);
++    ok = (fclose(f) == 0) && ok;
++    free(z);
++    return ok;
++}
++
++/* ---------------------------------------------------------------- dump */
++
++static int make_dirs(const char *path)
++{
++    char buf[1024];
++    size_t i, n = strlen(path);
++
++    if (n >= sizeof buf)
++        return 0;
++    memcpy(buf, path, n + 1);
++    for (i = 1; i <= n; i++) {
++        if (buf[i] == '/' || buf[i] == '\\' || buf[i] == '\0') {
++            char c = buf[i];
++            buf[i] = '\0';
++#ifdef _WIN32
++            _mkdir(buf);
++#else
++            mkdir(buf, 0755);
++#endif
++            buf[i] = c;
++        }
++    }
++    return 1;
++}
++
++static int file_exists(const char *path)
++{
++    struct stat st;
++    return stat(path, &st) == 0;
++}
++
++/* Keys already dumped, this run or an earlier one into the same folder. */
++static char  **g_seen;
++static size_t  g_seen_n, g_seen_cap;
++
++static uint64_t str_hash(const char *s)
++{
++    uint64_t h = FNV64_OFFSET;
++    while (*s)
++        h = (h ^ (uint8_t)*s++) * FNV64_PRIME;
++    return h;
++}
++
++/* An open-addressed set of key strings. */
++static int seen_has_or_add(const char *key, int add)
++{
++    size_t i;
++
++    if (g_seen_n * 2 >= g_seen_cap) {
++        size_t cap = g_seen_cap ? g_seen_cap * 2 : 1024, k;
++        char **t = (char **)calloc(cap, sizeof *t);
++        if (!t)
++            return 0;
++        for (k = 0; k < g_seen_cap; k++)
++            if (g_seen[k]) {
++                size_t j = (size_t)str_hash(g_seen[k]) & (cap - 1);
++                while (t[j])
++                    j = (j + 1) & (cap - 1);
++                t[j] = g_seen[k];
++            }
++        free(g_seen);
++        g_seen = t;
++        g_seen_cap = cap;
++    }
++    i = (size_t)str_hash(key) & (g_seen_cap - 1);
++    while (g_seen[i]) {
++        if (strcmp(g_seen[i], key) == 0)
++            return 1;
++        i = (i + 1) & (g_seen_cap - 1);
++    }
++    if (add) {
++        g_seen[i] = strdup(key);
++        g_seen_n++;
++    }
++    return 0;
++}
++
++static FILE *g_index;
++static DWORD g_start_ms;
++
++static void dump_init(void)
++{
++    static int done;
++    char path[1200];
++    FILE *f;
++
++    if (done)
++        return;
++    done = 1;
++    g_start_ms = GetTickCount();
++    make_dirs(dump_dir());
++    snprintf(path, sizeof path, "%s/index.csv", dump_dir());
++    /* Keys an earlier run already wrote: the index's first column. */
++    f = fopen(path, "r");
++    if (f) {
++        char line[512];
++        while (fgets(line, sizeof line, f)) {
++            char *c = strchr(line, ',');
++            if (c && strncmp(line, "key,", 4) != 0) {
++                *c = '\0';
++                seen_has_or_add(line, 1);
++            }
++        }
++        fclose(f);
++    }
++    g_index = fopen(path, "a");
++    if (g_index) {
++        fseek(g_index, 0, SEEK_END);
++        if (ftell(g_index) == 0)
++            fprintf(g_index, "key,file,width,height,format,format_name,levels,linear,"
++                    "texel_hash,palette_hash,stage,first_swap,first_ms,tag\n");
++        fflush(g_index);
++    }
++    fprintf(stderr, "[TEXDUMP] dumping textures to %s (%lu already there)\n", dump_dir(),
++            (unsigned long)g_seen_n);
++    fflush(stderr);
++}
++
++void texpack_dump(const char *key, const texpack_src *s, uint32_t pal_phys,
++                  uint64_t texel_hash, uint32_t palette_hash, uint32_t stage,
++                  unsigned long swap)
++{
++    char path[1200];
++    uint8_t *rgba;
++    const char *tag;
++
++    if (!dump_dir())
++        return;
++    dump_init();
++    if (seen_has_or_add(key, 0)) {
++        g_dump_seen++;
++        return;
++    }
++    seen_has_or_add(key, 1);
++    snprintf(path, sizeof path, "%s/%s.png", dump_dir(), key);
++    if (!file_exists(path)) {
++        rgba = decode_level0(s, pal_phys);
++        if (!rgba || !write_png(path, rgba, s->width, s->height)) {
++            if (g_dump_failed++ < 5)
++                fprintf(stderr, "[TEXDUMP] %s: could not %s\n", key,
++                        rgba ? "write the file" : "decode the format");
++            free(rgba);
++            return;
++        }
++        free(rgba);
++    }
++    g_dumped++;
++    tag = getenv("RECOMP_TEX_DUMP_TAG");
++    if (g_index) {
++        fprintf(g_index, "%s,%s.png,%u,%u,0x%02X,%s,%u,%d,%016llx,%s%08x,%u,%lu,%lu,%s\n",
++                key, key, s->width, s->height, s->fmt, format_name(s->fmt), s->levels,
++                s->linear, (unsigned long long)texel_hash,
++                s->fmt == D3DFMT_P8 ? "" : "-", s->fmt == D3DFMT_P8 ? palette_hash : 0u,
++                stage, swap, (unsigned long)(GetTickCount() - g_start_ms), tag ? tag : "");
++        fflush(g_index);
++    }
++}
++
++/* ------------------------------------------------------------- the pack */
++
++/* key -> file, for every *.png under the pack folder, read once. bad: the
++file was tried and could not be used, so it is not read (or reported) again. */
++typedef struct { char *key, *path; int bad; } pack_file;
++static pack_file *g_files;
++static size_t     g_files_n, g_files_cap;
++
++static void pack_add(const char *dir, const char *name)
++{
++    size_t n = strlen(name);
++    char *key;
++
++    if (n < 5 || !(strcmp(name + n - 4, ".png") == 0 || strcmp(name + n - 4, ".PNG") == 0))
++        return;
++    if (g_files_n == g_files_cap) {
++        size_t cap = g_files_cap ? g_files_cap * 2 : 256;
++        pack_file *t = (pack_file *)realloc(g_files, cap * sizeof *t);
++        if (!t)
++            return;
++        g_files = t;
++        g_files_cap = cap;
++    }
++    key = (char *)malloc(n - 3);
++    if (!key)
++        return;
++    memcpy(key, name, n - 4);
++    key[n - 4] = '\0';
++    g_files[g_files_n].key = key;
++    g_files[g_files_n].path = (char *)malloc(strlen(dir) + n + 2);
++    if (!g_files[g_files_n].path) {
++        free(key);
++        return;
++    }
++    sprintf(g_files[g_files_n].path, "%s/%s", dir, name);
++    g_files[g_files_n].bad = 0;
++    g_files_n++;
++}
++
++static void pack_walk(const char *dir, int depth)
++{
++#ifdef _WIN32
++    WIN32_FIND_DATAA fd;
++    char pat[1200];
++    HANDLE h;
++
++    snprintf(pat, sizeof pat, "%s\\*", dir);
++    h = FindFirstFileA(pat, &fd);
++    if (h == INVALID_HANDLE_VALUE)
++        return;
++    do {
++        if (fd.cFileName[0] == '.')
++            continue;
++        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
++            char sub[1200];
++            snprintf(sub, sizeof sub, "%s\\%s", dir, fd.cFileName);
++            if (depth < 8)
++                pack_walk(sub, depth + 1);
++        } else {
++            pack_add(dir, fd.cFileName);
++        }
++    } while (FindNextFileA(h, &fd));
++    FindClose(h);
++#else
++    DIR *d = opendir(dir);
++    struct dirent *de;
++
++    if (!d)
++        return;
++    while ((de = readdir(d)) != NULL) {
++        char sub[1200];
++        struct stat st;
++        if (de->d_name[0] == '.')
++            continue;
++        snprintf(sub, sizeof sub, "%s/%s", dir, de->d_name);
++        if (stat(sub, &st) != 0)
++            continue;
++        if (S_ISDIR(st.st_mode)) {
++            if (depth < 8)
++                pack_walk(sub, depth + 1);
++        } else {
++            pack_add(dir, de->d_name);
++        }
++    }
++    closedir(d);
++#endif
++}
++
++static int pack_cmp(const void *a, const void *b)
++{
++    const pack_file *x = (const pack_file *)a, *y = (const pack_file *)b;
++    int c = strcmp(x->key, y->key);
++    return c ? c : strcmp(x->path, y->path);
++}
++
++static void pack_init(void)
++{
++    static int done;
++    size_t i, dups = 0;
++
++    if (done)
++        return;
++    done = 1;
++    pack_walk(pack_dir(), 0);
++    qsort(g_files, g_files_n, sizeof *g_files, pack_cmp);
++    for (i = 1; i < g_files_n; i++)
++        if (strcmp(g_files[i].key, g_files[i - 1].key) == 0)
++            dups++;
++    fprintf(stderr, "[TEXPACK] %s: %lu texture(s)%s\n", pack_dir(), (unsigned long)g_files_n,
++            g_files_n ? "" : " -- nothing will be replaced");
++    if (dups)
++        fprintf(stderr, "[TEXPACK] %lu key(s) appear in more than one folder; the first "
++                "path in sort order is used\n", (unsigned long)dups);
++    fflush(stderr);
++}
++
++static pack_file *pack_find(const char *key)
++{
++    size_t lo = 0, hi = g_files_n;
++    while (lo < hi) {
++        size_t mid = (lo + hi) / 2;
++        int c = strcmp(g_files[mid].key, key);
++        if (c == 0) {
++            while (mid > 0 && strcmp(g_files[mid - 1].key, key) == 0)
++                mid--;
++            return &g_files[mid];
++        }
++        if (c < 0)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    return NULL;
++}
++
++/* The next level down: 2x2 boxes, colour weighted by alpha (so a texel the
++ * artist left black under alpha 0 does not darken its neighbours), and an
++ * odd edge folded into the last box. */
++static void downsample(const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst,
++                       uint32_t dw, uint32_t dh)
++{
++    uint32_t x, y;
++
++    for (y = 0; y < dh; y++)
++        for (x = 0; x < dw; x++) {
++            uint32_t x0 = x * 2, y0 = y * 2;
++            uint32_t x1 = x0 + 1 < sw ? x0 + 1 : x0, y1 = y0 + 1 < sh ? y0 + 1 : y0;
++            const uint8_t *p[4];
++            uint32_t sa = 0, c[3] = { 0, 0, 0 }, cu[3] = { 0, 0, 0 }, k, ch;
++            uint8_t *d = dst + ((size_t)y * dw + x) * 4;
++
++            if (x0 >= sw) x0 = x1 = sw - 1;
++            if (y0 >= sh) y0 = y1 = sh - 1;
++            p[0] = src + ((size_t)y0 * sw + x0) * 4;
++            p[1] = src + ((size_t)y0 * sw + x1) * 4;
++            p[2] = src + ((size_t)y1 * sw + x0) * 4;
++            p[3] = src + ((size_t)y1 * sw + x1) * 4;
++            for (k = 0; k < 4; k++) {
++                sa += p[k][3];
++                for (ch = 0; ch < 3; ch++) {
++                    c[ch] += (uint32_t)p[k][ch] * p[k][3];
++                    cu[ch] += p[k][ch];
++                }
++            }
++            for (ch = 0; ch < 3; ch++)
++                d[ch] = (uint8_t)(sa ? (c[ch] + sa / 2) / sa : (cu[ch] + 2) / 4);
++            d[3] = (uint8_t)((sa + 2) / 4);
++        }
++}
++
++struct IDirect3DTexture8 *texpack_load(const char *key, const texpack_src *s,
++                                       uint32_t *hd_bytes)
++{
++    const char *path;
++    pack_file *pf;
++    int w = 0, h = 0, n = 0;
++    uint32_t scale, levels, l, max_dim;
++    uint8_t *img, **chain;
++    IDirect3DTexture8 *tex = NULL;
++    DWORD t0;
++
++    if (!pack_dir())
++        return NULL;
++    pack_init();
++    pf = pack_find(key);
++    if (!pf || pf->bad) {
++        g_pack_misses++;
++        return NULL;
++    }
++    path = pf->path;
++    t0 = GetTickCount();
++    img = stbi_load(path, &w, &h, &n, 4);
++    if (!img) {
++        g_pack_bad++;
++        pf->bad = 1;
++        fprintf(stderr, "[TEXPACK] %s: not a PNG stb_image can read (%s); the original "
++                "is used\n", path, stbi_failure_reason());
++        return NULL;
++    }
++    scale = (uint32_t)w / s->width;
++    if (w <= 0 || h <= 0 || (uint32_t)w % s->width || (uint32_t)h % s->height || !scale ||
++        (uint32_t)h / s->height != scale || (uint32_t)w > 16384u || (uint32_t)h > 16384u) {
++        g_pack_bad++;
++        pf->bad = 1;
++        fprintf(stderr, "[TEXPACK] %s: %dx%d is not one whole multiple of the title's "
++                "%ux%u; the original is used\n", path, w, h, s->width, s->height);
++        stbi_image_free(img);
++        return NULL;
++    }
++    if (alpha_is_one(s->fmt)) {
++        size_t i;
++        for (i = 0; i < (size_t)w * h; i++)
++            img[i * 4 + 3] = 0xFF;
++    }
++    max_dim = (uint32_t)(w > h ? w : h);
++    for (levels = 1; (max_dim >> levels) > 0 && levels < 16; levels++)
++        ;
++    chain = (uint8_t **)calloc(levels, sizeof *chain);
++    if (!chain) {
++        stbi_image_free(img);
++        return NULL;
++    }
++    chain[0] = img;
++    *hd_bytes = (uint32_t)w * (uint32_t)h * 4u;
++    for (l = 1; l < levels; l++) {
++        uint32_t pw = (uint32_t)w >> (l - 1), ph = (uint32_t)h >> (l - 1);
++        uint32_t lw = (uint32_t)w >> l, lh = (uint32_t)h >> l;
++        if (!pw) pw = 1;
++        if (!ph) ph = 1;
++        if (!lw) lw = 1;
++        if (!lh) lh = 1;
++        chain[l] = (uint8_t *)malloc((size_t)lw * lh * 4);
++        if (!chain[l]) {
++            levels = l;
++            break;
++        }
++        downsample(chain[l - 1], pw, ph, chain[l], lw, lh);
++        *hd_bytes += lw * lh * 4u;
++    }
++    if (FAILED(d3d8_CreateTextureScaledRGBA(s->width, s->height, scale, s->linear, levels,
++                                            (const BYTE *const *)chain, &tex)))
++        tex = NULL;
++    for (l = 1; l < levels; l++)
++        free(chain[l]);
++    free(chain);
++    stbi_image_free(img);
++    if (!tex) {
++        g_pack_bad++;
++        pf->bad = 1;
++        fprintf(stderr, "[TEXPACK] %s: the host could not make a %dx%d texture; the "
++                "original is used\n", path, w, h);
++        return NULL;
++    }
++    g_pack_hits++;
++    g_pack_bytes += *hd_bytes;
++    g_pack_ms += (double)(GetTickCount() - t0);
++    {
++        static int said;
++        if (said++ < 8)
++            fprintf(stderr, "[TEXPACK] %s -> %dx%d (%ux), %u level(s)\n", key, w, h, scale,
++                    levels);
++    }
++    return tex;
++}
++
++void texpack_report(void)
++{
++    if (dump_dir())
++        fprintf(stderr, "[TEXDUMP] %lu written, %lu seen before, %lu failed\n", g_dumped,
++                g_dump_seen, g_dump_failed);
++    if (pack_dir())
++        fprintf(stderr, "[TEXPACK] %lu replaced (%.1f MB made, %.0f ms loading), %lu not in "
++                "the pack, %lu unusable\n", g_pack_hits,
++                (double)g_pack_bytes / (1024.0 * 1024.0), g_pack_ms, g_pack_misses,
++                g_pack_bad);
++}

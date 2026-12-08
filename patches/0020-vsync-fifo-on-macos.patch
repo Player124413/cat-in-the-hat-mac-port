@@ -1,0 +1,62 @@
+Vsync on macOS: FIFO for presentation interval 0 (vsync / RECOMP_VSYNC).
+
+MoltenVK offers only FIFO and IMMEDIATE, and IMMEDIATE is a CAMetalLayer
+without display sync, which tears in fullscreen (the user saw it in Cat in
+the Hat at 4x, 120 Hz, fullscreen on a 120 Hz MacBook Pro). vsync defaults
+to 1 on macOS and 0 elsewhere; vsync = 0 restores the old order, and
+RECOMP_VK_PRESENT still wins over both. Windows is unchanged.
+
+Verified 2026-11-25, scripted runs only (vs-fifo, vs-immediate at 1x;
+vs2-fifo4x, vs3-irq1ms with the play/ settings at 4x): same game speed, no
+extra late frames. Tearing itself can't be seen in a scripted run; not yet
+checked by hand. Shared runtime: needs the Windows TS2/BLiNX regression
+(only for the default, which is off there) before upstream.
+
+diff --git a/src/d3d/rhi_vulkan.c b/src/d3d/rhi_vulkan.c
+index 7919d67..bc8c75c 100644
+--- a/src/d3d/rhi_vulkan.c
++++ b/src/d3d/rhi_vulkan.c
+@@ -75,6 +75,7 @@ struct wl_surface;
+ #include "rhi_backend.h"
+ #include "rhi_vulkan_bindings.h"
+ #include "rhi_shader_cache.h"
++#include "recomp_config.h"
+ 
+ /* d3d8_compile.c: every backend shows each HLSL source to it first. */
+ void d3d8_hlsl_note(const char *src, size_t len, const char *name,
+@@ -799,6 +800,26 @@ static VkPresentModeKHR choose_mode(uint32_t interval)
+             if (modes[i] == m)
+                 return m;
+     }
++    /* After RECOMP_VK_PRESENT, which still wins: vsync (RECOMP_VSYNC),
++     * FIFO for interval 0 too, so a frame never tears. On macOS it is the default: MoltenVK offers no MAILBOX, and
++     * IMMEDIATE there is a layer without display sync, which tears in
++     * fullscreen, where the window server hands the layer straight to the
++     * display. macOS varies a variable-refresh display's rate under FIFO, so
++     * vrr loses nothing. It waits at most one refresh when a title presents
++     * faster than the display: the Burnout 2 regression above, capped at the
++     * display's rate rather than the console's, which is the price of no
++     * tearing. "vsync = 0" goes back to the order below. */
++    {
++#ifdef __APPLE__
++        int vsync = recomp_config_int("RECOMP_VSYNC", "vsync", 1);
++#else
++        int vsync = recomp_config_int("RECOMP_VSYNC", "vsync", 0);
++#endif
++        if (vsync)
++            for (i = 0; i < n; i++)
++                if (modes[i] == VK_PRESENT_MODE_FIFO_KHR)
++                    return VK_PRESENT_MODE_FIFO_KHR;
++    }
+     for (k = 0; k < sizeof order / sizeof order[0]; k++)
+         for (i = 0; i < n; i++)
+             if (modes[i] == pick[k])
+@@ -1910,7 +1931,7 @@ static int v_device_create(const RhiDeviceDesc *dd)
+     fprintf(stderr, "[RHI] vulkan: %s, Vulkan %u.%u, present mode %s%s, depth %s%s\n",
+             V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion),
+             VK_API_VERSION_MINOR(V.props.apiVersion), mode_name(SC.mode),
+-            SC.mode == VK_PRESENT_MODE_FIFO_KHR ? " (blocks: the Burnout 2 throttle)" : "",
++            SC.mode == VK_PRESENT_MODE_FIFO_KHR ? " (vsync: no tearing; waits for the display, vsync = 0 for none)" : "",
+             V.depth24 == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
+             V.validation ? ", validation on" : "");
+     return 0;

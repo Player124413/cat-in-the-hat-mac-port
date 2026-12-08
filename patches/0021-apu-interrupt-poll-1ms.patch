@@ -1,0 +1,214 @@
+APU interrupt polled every 1 ms between vblanks (RECOMP_APU_IRQ_POLL_US).
+
+The kernel's timer thread raised the APU's interrupt line only on the vblank
+tick, so each DirectSound trap held the voice processor up to 16.7 ms (the
+console's ISR answers in microseconds). In a busy scene the game traps 8-10
+times a second, and the 40 ms host queue ran dry: Cat in the Hat's hand-play
+recording had 285 dropouts in 5 minutes (exact silence, multiples of 256
+samples, most one 1024-sample device buffer). Now, while an APU is attached,
+the thread wakes every RECOMP_APU_IRQ_POLL_US (default 1000; 0 = once a
+vblank, as before) inside the existing 10 ms cap, raises the line if pending
+and drains the DPC its ISR queues. The APU path's trapped wait is 1 ms
+instead of 5. Adds an "[APU] last 10 s: front end stopped ..." line, printed
+only when a stop went over 20 ms or the host queue was found empty.
+
+Verified 2026-11-25, scripted runs with the play/ settings (4x, 120 Hz,
+everything on), same 200 s route into the clock level: vs2-fifo4x 40
+dropouts, stops up to 16.6 ms; vs3-irq1ms 1 dropout (at start-up, in both),
+no stop over 20 ms, same frame counts and loudness. Not yet heard by hand.
+Also counts idle-voice notices that arrive while the previous one is still
+trapped ("idle notices overwritten" on the [APU] line, apu_vp_xemu.c): about
+4 in a 200 s route. They are harmless, since the title guard in
+recomp_manual.c (sub_001A35E5, title code, not in this patch) drops a notice
+for a voice that is already free.
+Shared runtime: needs the Windows TS2/BLiNX regression before upstream.
+
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -594,12 +594,69 @@
+ 
+ static void throttle(MCPXAPUState *d);
+ 
++/* What starves the device, counted for a line every 10 s (only when
++ * something happened): the front end held trapped, halted or off -- no
++ * frame is made meanwhile -- and the host's queue found empty. */
++static struct {
++    int64_t since_us, window_us;
++    int stalls, long_stalls, dry, low;
++    int64_t worst_us;
++    uint32_t why;
++} g_starve;
++
++int g_apu_idle_overwritten;   /* apu_vp_xemu.c, SE2FE_IDLE_VOICE */
++
++static void starve_report(void)
++{
++    int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
++    if (!g_starve.window_us)
++        g_starve.window_us = now;
++    if (now - g_starve.window_us < 10000000)
++        return;
++    if (g_starve.long_stalls || g_starve.dry || g_apu_idle_overwritten)
++        fprintf(stderr, "[APU] last 10 s: front end stopped %d time(s), %d over 20 ms, "
++                "worst %.1f ms (fectl 0x%08X); host queue empty %d, under 10 ms %d; "
++                "idle notices overwritten %d\n",
++                g_starve.stalls, g_starve.long_stalls, g_starve.worst_us / 1000.0,
++                g_starve.why, g_starve.dry, g_starve.low, g_apu_idle_overwritten);
++    g_apu_idle_overwritten = 0;
++    g_starve.window_us = now;
++    g_starve.stalls = g_starve.long_stalls = g_starve.dry = g_starve.low = 0;
++    g_starve.worst_us = 0;
++}
++
++static void starve_stopped(uint32_t fectl)
++{
++    if (!g_starve.since_us) {
++        g_starve.since_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
++        g_starve.why = fectl;
++    }
++}
++
++static void starve_running(void)
++{
++    if (g_starve.since_us) {
++        int64_t us = qemu_clock_get_us(QEMU_CLOCK_REALTIME) - g_starve.since_us;
++        g_starve.stalls++;
++        if (us > 20000)
++            g_starve.long_stalls++;
++        if (us > g_starve.worst_us)
++            g_starve.worst_us = us;
++        g_starve.since_us = 0;
++    }
++    starve_report();
++}
++
+ static void throttle_to_device(MCPXAPUState *d)
+ {
+     int q;
+     if (d->ep_frame_div % 8)
+         return;
+     q = recomp_audio_output_mix_queued_ms();
++    if (q == 0)
++        g_starve.dry++;
++    else if (q > 0 && q < 10)
++        g_starve.low++;
+     if (q < 0) {
+         throttle(d);
+         return;
+@@ -678,9 +735,11 @@
+          * otherwise a frame when the host has room for it. */
+         if (recomp_audio_path_apu()) {
+             if (!apu_active) {
+-                qemu_cond_timedwait(&d->cond, &d->lock, 5);
++                starve_stopped(fectl);
++                qemu_cond_timedwait(&d->cond, &d->lock, 1);   /* the ISR clears it within ~1 ms */
+                 continue;
+             }
++            starve_running();
+             throttle_to_device(d);
+             se_frame(d);
+             continue;
+diff --git a/src/apu/apu_vp_xemu.c b/src/apu/apu_vp_xemu.c
+index 706210a..7d75c39 100644
+--- a/src/apu/apu_vp_xemu.c
++++ b/src/apu/apu_vp_xemu.c
+@@ -591,6 +591,14 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+         break;
+     case SE2FE_IDLE_VOICE:
+         if (d->regs[NV_PAPU_FETFORCE1] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE) {
++            /* xboxrecomp: a second idle voice in one frame, while the first
++             * trap is still up, replaces its voice number (FEDECPARAM);
++             * counted for the [APU] stall line. */
++            if ((d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) ==
++                NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
++                extern int g_apu_idle_overwritten;
++                g_apu_idle_overwritten++;
++            }
+             d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+             d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+             d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FETRAPREASON;
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -3299,7 +3299,7 @@
+     s_apu_irq_pending = pending;
+ }
+ 
+-static void kernel_apu_tick(void)
++static int kernel_apu_tick(void)
+ {
+     static unsigned n;
+     int claimed;
+@@ -3307,14 +3307,14 @@
+     uint32_t vector = APU_VECTOR;
+ 
+     if (!s_apu_irq_pending)
+-        return;
++        return 0;
+     if (!xbox_GetConnectedInterrupt(vector)) {
+         vector = APU_VECTOR_ACI;
+         if (!xbox_GetConnectedInterrupt(vector))
+-            return;
++            return 0;
+     }
+     if (!s_apu_irq_pending())
+-        return;
++        return 0;
+     claimed = kernel_raise_interrupt(vector);
+     if (n++ < 3) {
+         fprintf(stderr, "  [APU] interrupt (vector %u) -> ISR %s\n", vector,
+@@ -3322,6 +3322,7 @@
+                 claimed ? "claimed it" : "declined it");
+         fflush(stderr);
+     }
++    return 1;
+ }
+ 
+ /* The network card's interrupt, delivered (xbox_nic.c).
+@@ -3676,7 +3677,44 @@
+                  * granularity: never sleep longer than that. */
+                 if (wait_us > 10000)
+                     wait_us = 10000;
+-                if (hires) {
++                /* The APU's line, between vblanks. On the console its ISR
++                 * runs within microseconds of a trap; polled once a vblank,
++                 * the voice processor stood still up to 16.7 ms at each one
++                 * -- DirectSound traps several times a second in a busy
++                 * scene -- and the host's queue ran dry (Cat in the Hat:
++                 * about two dropouts a second). So wake every
++                 * RECOMP_APU_IRQ_POLL_US (1000; 0 polls once a vblank, as
++                 * before) while an APU is attached, and run the DPC its ISR
++                 * queues straight after. */
++                {
++                    static int poll_us = -1;
++                    if (poll_us < 0) {
++                        poll_us = recomp_config_int("RECOMP_APU_IRQ_POLL_US", NULL, 1000);
++                        if (poll_us < 0)
++                            poll_us = 0;
++                    }
++                    while (poll_us > 0 && s_apu_irq_pending && wait_us > poll_us) {
++                        if (!hires || host_timer_wait_us(hires, poll_us, INFINITE) == HOST_WAIT_NOT_ARMED)
++                            Sleep(1);
++                        if (kernel_apu_tick()) {
++                            int held = xbox_DispatchLockEnterTimed(100);
++                            kernel_drain_dpcs();
++                            if (held)
++                                xbox_DispatchLockLeave();
++                        }
++                        {
++                            /* Still inside the 10 ms cap, and never past
++                             * the vblank. */
++                            LONGLONG left = vblank_clock_wait_us();
++                            wait_us -= poll_us;
++                            if (left < wait_us)
++                                wait_us = left;
++                        }
++                    }
++                }
++                if (wait_us <= 0) {
++                    /* the vblank came while polling */
++                } else if (hires) {
+                     /* A timer that will not arm must not become a spin. */
+                     if (host_timer_wait_us(hires, wait_us, INFINITE) == HOST_WAIT_NOT_ARMED)
+                         Sleep(1);

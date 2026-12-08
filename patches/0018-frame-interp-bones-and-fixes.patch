@@ -1,0 +1,247 @@
+--- a/src/hle/hle_d3d8_interp.c
++++ b/src/hle/hle_d3d8_interp.c
+@@ -106,6 +106,8 @@
+                                                   * program writes oPos from, or -1 */
+     int wvp_ok;                                  /* its world-view-projection blends */
+     int wvp_hold;                                /* skinned: held at N's (interp_skinned) */
++    int pal_lo;                                  /* skinned, bones mode: the first palette
++                                                  * register (host), or -1 */
+ } InterpDraw;
+ 
+ typedef struct {
+@@ -113,6 +115,7 @@
+     size_t     len, cap;
+     InterpDraw *draws;
+     float     *regs;                             /* g_nregs float4s a draw */
++    float     *pal;                              /* PAL_REGS float4s a draw (bones mode) */
+     int        ndraws, cap_draws;
+     uint8_t   *retire;                           /* ops run when the list is done */
+     size_t     rlen, rcap;
+@@ -139,6 +142,10 @@
+ static Prepared  *g_prep;                        /* g_groups a draw of the current list */
+ static int        g_prep_cap;
+ static int        g_ref_draw = -1;               /* whose motion is the camera's */
++static unsigned long g_bones_blended, g_bones_cut; /* skinned draws, bones mode */
++/* wvp mode, by 3D draw: no own register, matched, not the scene's target,
++ * held, prepared, cut (the report's second line). */
++static unsigned long g_w_noreg, g_w_unmatched, g_w_offscene, g_w_hold, g_w_ok, g_w_cut, g_w_prevreg;
+ 
+ /* Per-program world-view-projection (wvp_mode). A title whose programs each
+  * transform by a combined matrix in registers of their own -- The Cat in the
+@@ -209,7 +216,10 @@
+     return 1;
+ }
+ 
++enum { SKIN_HOLD, SKIN_CAMERA, SKIN_BONES };
++#define PAL_REGS 54                              /* host c0..c53: Xbox c[-96..-43] */
+ static int skinned_hold_setting(void);
++static int skinned_mode_setting(void);
+ 
+ static void push(uint8_t **buf, size_t *len, size_t *cap, void (*fn)(const void *),
+                  const void *arg, size_t size, int draw, int *whole)
+@@ -262,6 +272,12 @@
+             return;
+         }
+         l->regs = g;
++        g = (float *)realloc(l->pal, (size_t)n * PAL_REGS * 4 * sizeof(float));
++        if (!g) {
++            l->whole = 0;
++            return;
++        }
++        l->pal = g;
+         l->cap_draws = n;
+     }
+     l->draws[l->ndraws].key = *key;
+@@ -276,6 +292,7 @@
+     l->draws[l->ndraws].wvp_reg = -1;
+     l->draws[l->ndraws].wvp_ok = 0;
+     l->draws[l->ndraws].wvp_hold = 0;
++    l->draws[l->ndraws].pal_lo = -1;
+     if (g_wvp && key->uses_proj && g_proj >= 0) {
+         int reg = d3d8_vsh_bound_proj_reg();
+         if (reg >= 0 && reg + 3 < NV2A_VS_MAX_CONSTANTS) {
+@@ -283,6 +300,17 @@
+             l->draws[l->ndraws].reads_proj = 1;
+             l->draws[l->ndraws].wvp_hold =
+                 d3d8_vsh_bound_const_indexed() && skinned_hold_setting();
++            if (d3d8_vsh_bound_const_indexed() &&
++                reg <= PAL_REGS && 185 < NV2A_VS_MAX_CONSTANTS) {
++                int lo = (int)c[185 * 4 + 2] + 96;       /* Xbox c[89].z */
++                if (lo < 0)
++                    lo = 0;
++                if (lo < reg) {
++                    l->draws[l->ndraws].pal_lo = lo;
++                    memcpy(l->pal + (size_t)l->ndraws * PAL_REGS * 4, c,
++                           (size_t)reg * 4 * sizeof(float));
++                }
++            }
+         }
+     }
+     l->draws[l->ndraws].groups =
+@@ -699,16 +727,56 @@
+  * following. Held, it stays where frame N put it on screen and the floor
+  * slides under it by as much instead. "camera" blends the camera. The fix
+  * for both is blending the bones (tier 3 in the design; not drafted). */
+-static int skinned_hold_setting(void)
++static int skinned_mode_setting(void)
+ {
+-    static int hold = -1;
+-    if (hold < 0) {
++    static int mode = -1;
++    if (mode < 0) {
+         const char *v = recomp_config_lookup("RECOMP_INTERP_SKINNED", "interp_skinned");
+-        hold = !(v && strcmp(v, "camera") == 0);
++        mode = !v ? SKIN_BONES : strcmp(v, "camera") == 0 ? SKIN_CAMERA :
++               strcmp(v, "hold") == 0 ? SKIN_HOLD : SKIN_BONES;
+     }
+-    return hold;
++    return mode;
+ }
+ 
++static int skinned_hold_setting(void)
++{
++    return skinned_mode_setting() == SKIN_HOLD;
++}
++
++/* "bones" (the default): the palette is blended too, so the character moves
++ * through the world and through its pose at the in-between moment, and its
++ * ViewProj (c[-42]) as the camera. The palette is the registers below the
++ * program's matrix, from c[89].z (the base its a0 indexing adds; Xbox
++ * numbering, so host = base + 96) up to it. Each bone (3 rows) is blended
++ * linearly, which for linear blend skinning is a linear blend of skinned
++ * positions; a bone whose row lengths change by more than 20% or whose
++ * place jumps is a cut, and the draw keeps N's palette. */
++static int bones_blend(const float *pa, const float *pb, int lo, int hi, double a,
++                       float *out)
++{
++    int r, k;
++
++    for (r = lo; r + 2 < hi; r += 3) {
++        int row;
++        for (row = 0; row < 3; row++) {
++            const float *x = pa + (r + row) * 4, *y = pb + (r + row) * 4;
++            double la = sqrt((double)x[0] * x[0] + (double)x[1] * x[1] + (double)x[2] * x[2]);
++            double lb = sqrt((double)y[0] * y[0] + (double)y[1] * y[1] + (double)y[2] * y[2]);
++            double mv = fabs((double)y[3] - (double)x[3]);
++            if (la > 1e-6 || lb > 1e-6) {
++                if (la < 1e-6 || lb < 1e-6 || la / lb > 1.2 || lb / la > 1.2)
++                    return 0;
++            }
++            if (mv > 0.5 * (fabs((double)x[3]) + fabs((double)y[3])) + 50.0)
++                return 0;
++        }
++    }
++    for (r = lo; r < hi; r++)
++        for (k = 0; k < 4; k++)
++            out[r * 4 + k] = (float)((1.0 - a) * pa[r * 4 + k] + a * pb[r * 4 + k]);
++    return 1;
++}
++
+ static int wvp_mode_setting(void)
+ {
+     static int on = -1;
+@@ -1007,6 +1075,14 @@
+         }
+         if (d->cut)
+             cut += d->key.prims;
++        if (g_wvp) {
++            if (d->wvp_reg < 0) g_w_noreg++;
++            else if (d->key.target != g_scene_target) g_w_offscene++;
++            else if (d->wvp_hold) g_w_hold++;
++            else if (prev->draws[d->match].wvp_reg != d->wvp_reg) g_w_prevreg++;
++            else if (d->wvp_ok) g_w_ok++;
++            if (d->cut) g_w_cut++;
++        }
+     }
+     /* RECOMP_INTERP_ACCOUNT=<from>-<to>: for frames at those lockstep ticks,
+      * the 3D primitives by what matching made of them, and how much of the
+@@ -1241,12 +1317,33 @@
+          * (camera_back), so what only N sees keeps up with the rest. */
+         float x[16];
+         Lens l;
++        int pal_set = 0;
+ 
+         if (blend && d->wvp_ok) {
+             lens_blend(&g_wvp_lens[i * 2], &g_wvp_lens[i * 2 + 1], a, &l);
+             blend_group(&g_wvp_prep[i], a, x);
+             wvp_join(&l, x, out);
+-        } else if (!blend && g_cam_back_ok && d->match < 0 && g_ref_draw >= 0 &&
++            if (d->pal_lo >= 0 && prev->draws[d->match].pal_lo == d->pal_lo &&
++                skinned_mode_setting() == SKIN_BONES) {
++                float pal[PAL_REGS * 4];
++                if (bones_blend(prev->pal + (size_t)d->match * PAL_REGS * 4,
++                                cur->pal + (size_t)i * PAL_REGS * 4, d->pal_lo, d->wvp_reg,
++                                a, pal)) {
++                    d3d8_vsh_set_constant(d->pal_lo, pal + d->pal_lo * 4,
++                                          d->wvp_reg - d->pal_lo);
++                    g_bones_blended++;
++                    pal_set = 1;
++                } else {
++                    g_bones_cut++;
++                }
++            }
++        }
++        /* A skinned draw's own bones as N had them, whatever the bank holds
++         * now: the title's constant writes are not all in the list. */
++        if (d->pal_lo >= 0 && !pal_set)
++            d3d8_vsh_set_constant(d->pal_lo, cur->pal + (size_t)i * PAL_REGS * 4 + d->pal_lo * 4,
++                                  d->wvp_reg - d->pal_lo);
++        if (!blend && g_cam_back_ok && d->match < 0 && g_ref_draw >= 0 &&
+                    !d->wvp_hold && d->key.target == g_scene_target &&
+                    wvp_lens(b, &g_lens_cur, g_lens_cur_ok, &l) && wvp_split(b, &l, x)) {
+             float y[16];
+@@ -1441,6 +1538,20 @@
+     double turn[9], sx = 0.0, sy = 0.0;
+     size_t off;
+ 
++    {   /* Test aid: RECOMP_INTERP_FORCE_ALPHA=<0..1> draws every in-between frame at
++         * that blend. At 0 a dump of it (RECOMP_INTERP_DUMP) is the frame before in all
++         * that blends, which shows what does not. */
++        static int read;
++        static double force = -1.0;
++        if (!read) {
++            const char *f = getenv("RECOMP_INTERP_FORCE_ALPHA");
++            read = 1;
++            if (f && *f)
++                force = atof(f);
++        }
++        if (force >= 0.0)
++            a = force;
++    }
+     if (!xbox_D3D8InterpBegin()) {
+         static int said;
+         if (!said++) {
+@@ -1486,8 +1597,14 @@
+         h->fn(h->size ? (const void *)(h + 1) : NULL);
+         /* wvp mode: the draw's own register back to N's, as the list has
+          * it, before anything else reads it for something else. */
+-        if (h->draw >= 0 && g_wvp && cur->draws[h->draw].wvp_reg >= 0)
+-            d3d8_vsh_set_constant(cur->draws[h->draw].wvp_reg, regs_of(cur, h->draw), 4);
++        if (h->draw >= 0 && g_wvp && cur->draws[h->draw].wvp_reg >= 0) {
++            const InterpDraw *dd = &cur->draws[h->draw];
++            d3d8_vsh_set_constant(dd->wvp_reg, regs_of(cur, h->draw), 4);
++            if (dd->pal_lo >= 0)
++                d3d8_vsh_set_constant(dd->pal_lo,
++                                      cur->pal + (size_t)h->draw * PAL_REGS * 4 + dd->pal_lo * 4,
++                                      dd->wvp_reg - dd->pal_lo);
++        }
+         if (warped && g_orphans && (long long)off == g_inject_off && !fill_off())
+             fill_pass(a, off, turn, sx, sy);
+         off += sizeof(op_header) + INTERP_ALIGN(h->size);
+@@ -1725,6 +1842,16 @@
+             g_redraws ? g_off_ms_sum / (double)g_redraws : 0.0, g_off_ms_max,
+             g_redraws ? g_alpha_sum / (double)g_redraws : 0.0,
+             g_on ? "" : " (off)");
++    if (g_bones_blended || g_bones_cut)
++        fprintf(stderr, "[INTERP] skinned draws: %lu with bones blended, %lu kept at "
++                "frame N's pose (a bone jumped)\n", g_bones_blended, g_bones_cut);
++    g_bones_blended = g_bones_cut = 0;
++    if (g_wvp)
++        fprintf(stderr, "[INTERP] matched 3D draws: %lu own matrix ready, %lu no own register, "
++                "%lu off the scene target, %lu held, %lu register differs from the frame "
++                "before; %lu cut\n", g_w_ok, g_w_noreg, g_w_offscene, g_w_hold, g_w_prevreg,
++                g_w_cut);
++    g_w_noreg = g_w_unmatched = g_w_offscene = g_w_hold = g_w_ok = g_w_cut = g_w_prevreg = 0;
+     fflush(stderr);
+     g_frames = g_shown = g_late = g_held_2d = g_held_match = g_held_cut = 0;
+     g_held_other = 0;

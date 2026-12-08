@@ -1,0 +1,51 @@
+Replay: a texture's mip count fits its size
+
+An HD replacement texture (d3d8_CreateTextureScaledRGBA) is held at the
+title's size with the mip count of its larger host image -- a 256x1024
+texture at 4x has 13 levels. A capture records the title's size and that
+count, and the replay asked Metal for 13 levels at 256x1024, which Metal's
+validation stops on. The replay now creates at most the levels the size can
+hold and drops the rest. Replay only; the live run is unchanged.
+
+The capture also has only the title-size bytes of such a texture, which an
+HD replacement never fills, so it replays black. Capture without
+RECOMP_TEX_PACK to see a frame's textures in the replay.
+
+--- a/src/replay/d3d8_replay.c
++++ b/src/replay/d3d8_replay.c
+@@ -688,7 +688,7 @@
+     ReplayTexture *slot;
+     IDirect3DTexture8 *tex;
+     size_t total = 0, offset = 0;
+-    uint32_t l;
++    uint32_t l, create_levels;
+ 
+     if (c->bytes < sizeof *t || !(slot = texture_slot(r, t->id, 1))) {
+         r->malformed++;
+@@ -750,7 +750,16 @@
+      * writer that re-emits): replace it. */
+     release_slot(slot);
+     tex = NULL;
+-    if (FAILED(r->dev->lpVtbl->CreateTexture(r->dev, t->width, t->height, t->levels,
++    /* A texture the live run held at a larger host size than the title's
++     * (an HD replacement, d3d8_CreateTextureScaledRGBA) has the mip count of
++     * that size, more than the title's size can hold; the capture has the
++     * title-size levels only, so the extra ones are dropped. */
++    {
++        uint32_t dim = t->width > t->height ? t->width : t->height, fit = 1;
++        while (dim > 1) { dim >>= 1; fit++; }
++        create_levels = t->levels < fit ? t->levels : fit;
++    }
++    if (FAILED(r->dev->lpVtbl->CreateTexture(r->dev, t->width, t->height, create_levels,
+                                              t->usage, (D3DFORMAT)t->format,
+                                              D3DPOOL_MANAGED, &tex)) || !tex) {
+         note("[replay] texture %u (format 0x%02X %ux%u) could not be created\n",
+@@ -758,7 +767,7 @@
+         r->failed++;
+         return;
+     }
+-    for (l = 0; l < t->levels; l++) {
++    for (l = 0; l < create_levels; l++) {
+         fill_level(r, tex, l, bytes + offset, levels[l].pitch, levels[l].rows);
+         offset += levels[l].bytes;
+     }

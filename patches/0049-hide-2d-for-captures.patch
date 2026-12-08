@@ -1,0 +1,104 @@
+RECOMP_HIDE_2D: leave the title's HUD, menus and text out of the picture
+
+A capture-only switch for promo stills. With RECOMP_HIDE_2D=1 every draw
+the 2D placement (d3d8_place_2d_draw) reads as screen-space or title 2D is
+not drawn, except draws that sample the scene, screen passes, and quads
+spanning at least 90% of the guest width (the composite of a title that
+draws its world into a texture, as the Cat does). The world draws as
+before. Off by default; without the variable nothing changes.
+
+Verified 2026-11-27 on macOS with The Cat in the Hat, Wishy Washy (level
+27): the pickup counter and HUD are gone, the world is drawn as without
+the switch. Not checked on other titles, Windows or Linux. Shared D3D8
+code, but inert unless the variable is set.
+
+diff --git a/src/d3d/d3d8_device.c b/src/d3d/d3d8_device.c
+index 0b93765..6943247 100644
+--- a/src/d3d/d3d8_device.c
++++ b/src/d3d/d3d8_device.c
+@@ -2442,7 +2442,8 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
+     stage0_probe();
+     {
+         DWORD fb = feedback_begin();
+-        rhi_draw(vertex_count, 0);
++        if (!d3d8_hide_2d_draw())   /* RECOMP_HIDE_2D */
++            rhi_draw(vertex_count, 0);
+         feedback_end(fb);
+     }
+     free(softened);
+@@ -2502,7 +2503,8 @@ static HRESULT __stdcall dev_DrawIndexedPrimitiveUP(IDirect3DDevice8 *self, D3DP
+     stage0_probe();
+     {
+         DWORD fb = feedback_begin();
+-        rhi_draw_indexed(index_count, 0, 0);
++        if (!d3d8_hide_2d_draw())   /* RECOMP_HIDE_2D */
++            rhi_draw_indexed(index_count, 0, 0);
+         feedback_end(fb);
+     }
+ 
+@@ -3379,7 +3381,51 @@ int xbox_D3D8GetTwoDPlacement(uint32_t *tag)
+ /* Once per screen-space draw, after the shader path has said it is one:
+  * where it goes in widescreen. The title's placement when it gave one,
+  * otherwise the renderer's judgement from the draw's extent. */
++/* RECOMP_HIDE_2D=1, for screenshots and trailers: the title's HUD, menus
++ * and text are left out. A screen-space draw is skipped unless it is a pass
++ * over the whole screen (a fade, a tint, a copy of the frame), samples the
++ * title's own rendered frame (the Cat in the Hat composites its levels from
++ * a 640x480 texture) or spans 90% of the width. Read by the UP draws after
++ * their placement (d3d8_hide_2d_draw). */
++static int  g_hide_2d = -1;
++static BOOL g_hide_this_draw;
++static void d3d8_place_2d_draw_inner(const void *vertices, UINT stride, UINT count);
++
++BOOL d3d8_hide_2d_draw(void)
++{
++    return g_hide_this_draw;
++}
++
++static void decide_hide_2d(const void *vertices, UINT stride, UINT count)
++{
++    float lo = 0.0f, hi = 0.0f;
++    UINT guest_w;
++
++    g_hide_this_draw = FALSE;
++    if (g_hide_2d < 0) {
++        const char *v = getenv("RECOMP_HIDE_2D");
++        g_hide_2d = v && *v && strcmp(v, "0") != 0;
++        if (g_hide_2d)
++            fprintf(stderr, "[2D] RECOMP_HIDE_2D: the title's HUD, menus and text are not drawn\n");
++    }
++    if (!g_hide_2d || !(g_2d_screen_space || g_title_2d_draw))
++        return;
++    if (draw_samples_scene() || draw_is_screen_pass())
++        return;
++    guest_w = d3d8_GetGuestWidth();
++    if (guest_w && draw_extent(vertices, stride, count, &lo, &hi) &&
++        (hi - lo) >= (float)guest_w * 0.9f)
++        return;
++    g_hide_this_draw = TRUE;
++}
++
+ void d3d8_place_2d_draw(const void *vertices, UINT stride, UINT count)
++{
++    d3d8_place_2d_draw_inner(vertices, stride, count);
++    decide_hide_2d(vertices, stride, count);
++}
++
++static void d3d8_place_2d_draw_inner(const void *vertices, UINT stride, UINT count)
+ {
+     /* A fixed-function draw through the title's projection is 3D to the
+      * shader path. The title may know better: Max Payne draws its HUD, its
+diff --git a/src/d3d/d3d8_internal.h b/src/d3d/d3d8_internal.h
+index 2a2201d..e9f5cff 100644
+--- a/src/d3d/d3d8_internal.h
++++ b/src/d3d/d3d8_internal.h
+@@ -85,6 +85,9 @@ BOOL d3d8_draw_escapes_squeeze(const void *vertices, UINT stride, UINT count);
+  * widescreen, by the title's placement (xbox_D3D8SetTwoDPlacement) or else
+  * by d3d8_draw_escapes_squeeze. */
+ void d3d8_place_2d_draw(const void *vertices, UINT stride, UINT count);
++/* RECOMP_HIDE_2D: whether the draw just placed is a HUD, menu or text draw
++ * to leave out (d3d8_place_2d_draw decides). */
++BOOL d3d8_hide_2d_draw(void);
+ /* The scissor rectangle to draw with, if one is on (xbox_D3D8SetScissors). */
+ BOOL                 d3d8_GetScissor(RhiRect *out);
+ UINT                 d3d8_GetGuestHeight(void);

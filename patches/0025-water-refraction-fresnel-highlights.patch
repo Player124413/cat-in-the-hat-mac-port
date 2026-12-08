@@ -1,0 +1,513 @@
+Water upgrade (`water`, RECOMP_D3D8_WATER, 0..1, off by default): refraction,
+Fresnel and highlights for a title's water program.
+
+The Cat in the Hat draws its bath and washer water as several layers of one
+vertex program (a vertex wave) with one texture, blended SRCALPHA /
+INVSRCALPHA over the floor. With `water` above 0 and the title naming its
+water program (RECOMP_D3D8_WATER_PROGRAM, an FNV-1a hash of the microcode as
+d3d8_replay prints it), each such draw:
+  - copies the scene target just before it (so each layer sees the ones
+    under it) and samples that copy at the pixel, offset by ripples made
+    from the water texture's own luminance gradient and a slow sine
+    pattern, scaled down with distance -- refraction;
+  - rebuilds the view-space position from the depth and the camera
+    (P00, P11, Pxz, Pyz from the program's matrix register; the title gives
+    it with RECOMP_D3D8_WATER_PROJ_REG when the program moves the vertex
+    first) and takes the surface normal from screen derivatives;
+  - mixes the original water colour over the refracted scene by the
+    title's own alpha, then adds a Schlick Fresnel sheen toward a sky colour
+    and sun glints (the view ray reflected off the rippled normal against a
+    low sun ahead of the camera), both scaled by `water`.
+The pixel shader is the fixed-function one plus a block after the alpha
+test (FF_PS_SIG_WATER); its inputs are t8/s8 and pixel b1, which the
+Vulkan descriptor set declares (t12 and b3 are not declared: a shader using
+them reads nothing, which looked like the wrong picture being refracted).
+Only draws into the frame's 3D scene with the device's depth qualify
+(d3d8_GetSceneTargetForDraw). RECOMP_D3D8_WATER_DEBUG=1/2/3 shows the
+refracted scene, the original colour or the alpha.
+
+New src/d3d/d3d8_water.c; d3d8_shaders.c (FF_PS_SIG_WATER, source buffer
+raised to 24576), d3d8_device.c (d3d8_GetSceneTargetForDraw),
+d3d8_internal.h, CMakeLists.txt. Title half: 0025-title-water-program.diff.
+Applies on top of 0001-0024.
+
+Verified 2026-11-26 on macOS, Trouble Bath reached by script with
+CITH_CHEAT_ALL_LEVELS (patch 0024): replays of captured frames (debug views
+1-3 and the final picture) and live runs at the play/ settings (4x,
+widescreen, 120 Hz, post chain, HD textures): bathp-off against bathp2-on,
+same route, no errors, picture in
+recompose/games/_pipeline/catinthehat/water-before-after.png. Wishy Washy
+not yet looked at; cost not measured beyond "no visible slowdown" (one
+scene copy per water layer, about 7 a frame). Not by hand yet.
+Shared renderer code: needs the Windows TS2/BLiNX regression before
+upstream (with `water` off nothing changes: no copy, the FF shader
+signature is unchanged).
+
+--- a/src/d3d/d3d8_shaders.c
++++ b/src/d3d/d3d8_shaders.c
+@@ -497,9 +497,67 @@
+  * Above them, FF_PS_SIG_ALPHA_TEST: the alpha test can reject
+  * (d3d8_alpha_test_can_reject), and only then is it in the shader.
+  */
+-#define FF_PS_SRC_SIZE 16384
++#define FF_PS_SRC_SIZE 24576
+ #define FF_PS_SIG_ALPHA_TEST 0x100u
++/* FF_PS_SIG_WATER: the title's water (d3d8_water.c). After the stages, the
++ * scene behind the water is sampled through a ripple offset (t8) and the
++ * title's colour blended over it by its own alpha, as its blend would; then
++ * a sky reflection is mixed in the more the flatter the view (Fresnel) and a
++ * highlight on the ripples. Both are mixes, not additions, because a title
++ * stacks its water in layers. The result is written opaque, the blend having
++ * been done here. WaterCB (pixel b1) is d3d8_water.c's WaterConstants. */
++#define FF_PS_SIG_WATER 0x200u
+ 
++static const char g_ps_water_decl[] =
++    "Texture2D water_scene : register(t8);\n"
++    "SamplerState water_samp : register(s8);\n"
++    "cbuffer WaterCB : register(b1) {\n"
++    "    float4 WaterSize;\n"     /* w, h, 1/w, 1/h of the target */
++    "    float4 WaterCam;\n"      /* P00, P11, Pxz, Pyz */
++    "    float4 WaterParams;\n"   /* seconds, strength */
++    "};\n";
++
++static const char g_ps_water[] =
++    "    {\n"
++    "        float2 uv = input.pos.xy * WaterSize.zw;\n"
++    "#ifdef __spirv__\n"
++    "        float zv = 1.0 / max(input.pos.w, 1e-12);\n"   /* FragCoord.w is 1/w */
++    "#else\n"
++    "        float zv = input.pos.w;\n"
++    "#endif\n"
++    "        float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);\n"
++    "        float3 P = float3((ndc.x - WaterCam.z) * zv / WaterCam.x,\n"
++    "                          (ndc.y - WaterCam.w) * zv / WaterCam.y, zv);\n"
++    "        float3 N = cross(ddx(P), ddy(P));\n"
++    "        N = dot(N, N) > 1e-20 ? normalize(N) : float3(0, 1, 0);\n"
++    "        float3 V = normalize(-P);\n"
++    "        if (dot(N, V) < 0.0) N = -N;\n"
++    "        float t = WaterParams.x, k = WaterParams.y;\n"
++    "        float2 tc = input.tex0.xy;\n"
++    "        float2 r = float2(sin(tc.x * 31.0 + t * 1.6) + 0.6 * sin((tc.x + tc.y) * 53.0 - t * 2.3),\n"
++    "                          sin(tc.y * 37.0 - t * 1.3) + 0.6 * sin((tc.x - tc.y) * 47.0 + t * 1.9));\n"
++    "        float lum = dot(texels[0].rgb, float3(0.299, 0.587, 0.114));\n"
++    "        r += float2(ddx(lum), ddy(lum)) * 6.0;\n"
++    "        float nearf = saturate(2500.0 / (zv + 500.0));\n"   /* view units are mm */
++    "        float2 off = r * (0.010 * k * nearf);\n"
++    "        off.x *= WaterSize.y * WaterSize.z;\n"
++    "        float3 refr = water_scene.Sample(water_samp, uv + off).rgb;\n"
++    "        float cosv = saturate(dot(N, V));\n"
++    "        float fres = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);\n"
++    "        float3 col = lerp(refr, current.rgb, saturate(current.a));\n"
++    "        col = lerp(col, float3(0.80, 0.88, 0.95), fres * 0.45 * k);\n"
++    /* Sun glints: the view ray reflected off the rippled surface, against
++     * a low sun ahead of the camera (view space, +z into the screen). */
++    "        float3 Nr = normalize(N + float3(r.x, 0.0, r.y) * (0.25 * nearf));\n"
++    "        float3 R = reflect(-V, Nr);\n"
++    "        float glint = pow(saturate(dot(R, normalize(float3(0.15, 0.35, 1.0)))), 600.0);\n"
++    "        col = lerp(col, float3(1.0, 0.98, 0.92), saturate(glint * 1.2 * k));\n"
++    "        if (WaterParams.z == 1.0) col = refr;\n"
++    "        if (WaterParams.z == 2.0) col = current.rgb;\n"
++    "        if (WaterParams.z == 3.0) col = saturate(current.a);\n"
++    "        current = float4(col, 1.0);\n"
++    "    }\n";
++
+ static void build_ps_source(UINT sig, char *buf, int bufsize)
+ {
+     int off = 0;
+@@ -514,6 +572,8 @@
+         off += snprintf(buf + off, bufsize - off,
+                         "SamplerState samp%d : register(s%d);\n", i, i);
+     }
++    if (sig & FF_PS_SIG_WATER)
++        off += snprintf(buf + off, bufsize - off, "%s", g_ps_water_decl);
+     off += snprintf(buf + off, bufsize - off, "%s", g_ps_body);
+ 
+     for (i = 0; i < 4; i++) {
+@@ -529,6 +589,8 @@
+     off += snprintf(buf + off, bufsize - off, "%s", g_ps_tail);
+     if (sig & FF_PS_SIG_ALPHA_TEST)
+         off += snprintf(buf + off, bufsize - off, "%s", g_ps_alpha_test);
++    if (sig & FF_PS_SIG_WATER)
++        off += snprintf(buf + off, bufsize - off, "%s", g_ps_water);
+     off += snprintf(buf + off, bufsize - off, "%s", g_ps_end);
+ }
+ 
+@@ -1262,7 +1324,8 @@
+     if (d3d8_combiners_prepare_draw())
+         return;
+     if (!g_ps_cb) return;
+-    ps = ff_ps_get_shader(ff_ps_compute_signature());
++    ps = ff_ps_get_shader(ff_ps_compute_signature() |
++                          (d3d8_water_prepare_draw(handle, g_draw_is_program) ? FF_PS_SIG_WATER : 0u));
+     if (!ps) return;
+     rhi_set_shader(RHI_STAGE_PIXEL, ps);
+     rs = d3d8_GetRenderStates();
+--- a/src/d3d/d3d8_device.c
++++ b/src/d3d/d3d8_device.c
+@@ -2026,6 +2026,16 @@
+     d3d8_post_scene(g_device_state.rhi_scene_image, g_device_state.rhi_default_rtv,
+                     d3d8_GetDepthSampledView(), d3d8_GetDepthImage());
+     return 1;
++}
++
++RhiImage *d3d8_GetSceneTargetForDraw(void)
++{
++    if (!g_auto_ds || g_cur_ds != g_auto_ds)
++        return NULL;
++    if (g_cur_rt)
++        return g_cur_rt->subresource == 0 && scene_sized(g_cur_rt->width, g_cur_rt->height)
++               ? g_cur_rt->image : NULL;
++    return g_device_state.rhi_scene_image;
+ }
+ 
+ /* After d3d8_states_apply, so the program and its constants for this draw
+--- a/src/d3d/CMakeLists.txt
++++ b/src/d3d/CMakeLists.txt
+@@ -22,6 +22,8 @@ set(XBR_D3D8_SOURCES
+     d3d8_depthcopy.c
+     d3d8_clear.c
+     d3d8_display.c
++    d3d8_post.c
++    d3d8_water.c
+     d3d8_compile.c
+     rhi.c
+     rhi_shader_cache.c
+--- a/src/d3d/d3d8_internal.h
++++ b/src/d3d/d3d8_internal.h
+@@ -32,6 +32,13 @@ RhiImage            *d3d8_GetDepthImage(void);
+  * depth keeps its projection, which d3d8_GetWBufferProjection hands back as
+  * _33, _34, _43, _44 -- 0 when the depth holds Z (d3d8_device.c). */
+ void                 d3d8_NoteDepthWrite(const DWORD *rs);
++/* The image the current draw goes into when it is the frame's 3D scene (a
++ * scene-sized target or the back buffer, with the device's depth), else
++ * NULL (d3d8_device.c). For d3d8_water.c. */
++RhiImage            *d3d8_GetSceneTargetForDraw(void);
++/* d3d8_water.c: nonzero when this draw is the title's water and its extra
++ * inputs are bound; the pixel shader is then the FF_PS_SIG_WATER variant. */
++int                  d3d8_water_prepare_draw(DWORD handle, int is_program);
+ int                  d3d8_GetWBufferProjection(float out[4]);
+ void                 d3d8_GetTargetGuestSize(UINT *w, UINT *h);
+ /* The finished frame as a shader input: the offscreen scene target when
+--- a/src/d3d/d3d8_water.c
++++ b/src/d3d/d3d8_water.c
+@@ -0,0 +1,320 @@
++/*
++ * d3d8_water.c -- a title's water drawn with refraction, a Fresnel term and
++ * highlights.
++ *
++ * Console water of this era is usually one translucent texture over the
++ * scene, moved by a vertex wave: what lies under it shows through
++ * undisturbed, and it looks the same from straight above as from along the
++ * surface. This draws it the way later games do, on top of what the title
++ * draws:
++ *
++ *   - refraction: the scene behind the water, sampled through a ripple
++ *     offset, instead of the scene left as it was under the blend;
++ *   - Fresnel: a soft sky reflection mixed in the more the flatter the view
++ *     (Schlick, water's 2% at normal incidence);
++ *   - highlights: a soft light glinting off the ripples.
++ *
++ * The title's colour for the water is computed first, by the same
++ * fixed-function pixel shader as before (d3d8_shaders.c builds a variant
++ * with FF_PS_SIG_WATER, which appends the steps above), so the water keeps
++ * the title's colour and texture.
++ *
++ * Which draws are water: those made with the vertex program whose
++ * microcode hashes (FNV-1a over its words, as d3d8_replay prints it) to the
++ * title's water program, `water_program`, alpha-blended (SRCALPHA,
++ * INVSRCALPHA) into the frame's scene. The scene is copied before every
++ * water draw: a title draws its water as layers that build up colour (The
++ * Cat in the Hat's bath, 7 strips a frame), and each must see the ones
++ * under it, as its own blend does. A copy of a 4x scene is about 20 MB.
++ *
++ * The camera: the water program's projection register is read as
++ * d3d8_post.c reads a program's (P00, P11, Pxz, Pyz), so the pixel shader
++ * can rebuild each pixel's view-space position from its screen position and
++ * clip w, and from that the surface normal (screen derivatives) and the
++ * view direction. Ripples fade with distance, so far water stays calm. A
++ * water program usually moves the vertex before it projects it, which
++ * d3d8_vsh_bound_proj_reg does not recognise; the title then names the
++ * register (`water_proj_reg`, in d3d8_vsh_constant's numbering).
++ *
++ * Settings: `water` (RECOMP_D3D8_WATER), 0 (off, the default) to 1 (full),
++ * read once; `water_program` (RECOMP_D3D8_WATER_PROGRAM), the program's hash,
++ * and `water_proj_reg` (RECOMP_D3D8_WATER_PROJ_REG), both of which the title
++ * sets.
++ */
++#include "d3d8_internal.h"
++#include "d3d8_vsh.h"
++#include "d3d8_xbox.h"
++#include "recomp_config.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++/* Must match WaterCB in d3d8_shaders.c (pixel b1). */
++typedef struct {
++    float size[4];      /* target width, height, 1/width, 1/height */
++    float cam[4];       /* P00, P11, Pxz, Pyz */
++    float params[4];    /* seconds, strength, 0, 0 */
++} WaterConstants;
++
++#define WATER_SLOT 8u       /* t8 / s8: declared by every backend, used only by the post passes */
++#define WATER_CB_SLOT 1u    /* pixel b1: no scene pixel shader uses it */
++
++static struct {
++    int         read, tried, failed;
++    double      strength;
++    uint32_t    program;
++    int         proj_reg;       /* water_proj_reg, or -1 */
++    int         debug;
++
++    DWORD           hash_handle;    /* the last program hashed, and its answer */
++    const DWORD    *hash_mc;
++    int             hash_len;
++    int             hash_is_water;
++
++    RhiImage   *copy;
++    RhiView    *srv;
++    uint32_t    w, h;
++    RhiFormat   fmt;
++    RhiSampler *linear;
++    RhiBuffer  *cb;
++
++    int         prev_water;     /* the draw before this one was water */
++    RhiImage   *copied_from;
++    unsigned long copies, draws;
++    struct timespec t0;
++} g;
++
++static void read_settings(void)
++{
++    const char *p;
++
++    if (g.read) return;
++    g.read = 1;
++    g.strength = recomp_config_float("RECOMP_D3D8_WATER", "water", 0.0);
++    if (!(g.strength > 0.0)) g.strength = 0.0;
++    if (g.strength > 1.0) g.strength = 1.0;
++    p = recomp_config_lookup("RECOMP_D3D8_WATER_PROGRAM", "water_program");
++    g.program = p ? (uint32_t)strtoul(p, NULL, 0) : 0u;
++    g.proj_reg = recomp_config_int("RECOMP_D3D8_WATER_PROJ_REG", "water_proj_reg", -1);
++    g.debug = recomp_config_int("RECOMP_D3D8_WATER_DEBUG", "water_debug", 0);
++    if (g.strength > 0.0 && g.program)
++        fprintf(stderr, "D3D8: water %.2f: program 0x%08X drawn with refraction, Fresnel "
++                "and highlights\n", g.strength, g.program);
++    clock_gettime(CLOCK_MONOTONIC, &g.t0);
++}
++
++static int create(void)
++{
++    RhiBufferDesc bd;
++    RhiSamplerDesc sm;
++
++    if (g.failed) return 0;
++    if (g.tried) return 1;
++    g.tried = 1;
++    memset(&bd, 0, sizeof bd);
++    bd.size = sizeof(WaterConstants);
++    bd.usage = RHI_USAGE_DYNAMIC;
++    bd.bind = RHI_BIND_UNIFORM;
++    bd.cpu_access = RHI_CPU_WRITE;
++    memset(&sm, 0, sizeof sm);
++    sm.filter = RHI_FILTER_LINEAR;
++    sm.address_u = sm.address_v = sm.address_w = RHI_ADDRESS_CLAMP;
++    sm.compare = RHI_CMP_NEVER;
++    sm.max_lod = 3.402823466e+38f;
++    if (!(g.cb = rhi_buffer_create(&bd, NULL)) || !(g.linear = rhi_sampler_create(&sm))) {
++        fprintf(stderr, "D3D8: water: could not make its buffer or sampler; off\n");
++        g.failed = 1;
++        return 0;
++    }
++    return 1;
++}
++
++static int copy_get(uint32_t w, uint32_t h, RhiFormat fmt)
++{
++    RhiImageDesc d;
++    RhiViewDesc vd;
++
++    if (g.copy && g.w == w && g.h == h && g.fmt == fmt)
++        return 1;
++    if (g.srv) rhi_view_destroy(g.srv);
++    if (g.copy) rhi_image_destroy(g.copy);
++    g.srv = NULL;
++    g.copy = NULL;
++    memset(&d, 0, sizeof d);
++    d.type = RHI_IMAGE_2D;
++    d.width = w;
++    d.height = h;
++    d.depth = 1;
++    d.mip_levels = 1;
++    d.format = fmt;
++    d.samples = 1;
++    d.usage = RHI_USAGE_DEFAULT;
++    d.bind = RHI_BIND_SAMPLED;
++    if (!(g.copy = rhi_image_create(&d, NULL)))
++        return 0;
++    memset(&vd, 0, sizeof vd);
++    vd.dim = RHI_VIEW_DIM_2D;
++    vd.mip_count = 1;
++    vd.layer_count = 1;
++    if (!(g.srv = rhi_view_create(g.copy, RHI_VIEW_SAMPLED, &vd))) {
++        rhi_image_destroy(g.copy);
++        g.copy = NULL;
++        return 0;
++    }
++    g.w = w;
++    g.h = h;
++    g.fmt = fmt;
++    return 1;
++}
++
++/* Whether the bound program is the title's water, hashing its microcode
++ * once per program. */
++static int program_is_water(DWORD handle)
++{
++    int s;
++
++    for (s = 0; s < NV2A_VS_MAX_SLOTS; s++) {
++        DWORD h;
++        const DWORD *mc;
++        int len, dc;
++        const D3D8VshInput *decl;
++
++        if (!d3d8_vsh_get_slot(s, &h, &mc, &len, &decl, &dc) || h != handle)
++            continue;
++        if (h != g.hash_handle || mc != g.hash_mc || len != g.hash_len) {
++            uint32_t fnv = 0x811c9dc5u;
++            const uint8_t *p = (const uint8_t *)mc;
++            size_t i;
++
++            for (i = 0; i < (size_t)len * 4u * sizeof(DWORD); i++)
++                fnv = (fnv ^ p[i]) * 0x01000193u;
++            g.hash_handle = h;
++            g.hash_mc = mc;
++            g.hash_len = len;
++            g.hash_is_water = fnv == g.program;
++        }
++        return g.hash_is_water;
++    }
++    return 0;
++}
++
++/* P00, P11, Pxz, Pyz of the bound program's projection (see
++ * d3d8_post_note_camera for the shape), with the runtime's Hor+ applied. */
++static int camera(float out[4])
++{
++    float m[16], hp;
++    double mw[3], ww, pxz, pyz, kx[3], ky[3], p00, p11;
++    int reg, k, i;
++
++    reg = d3d8_vsh_bound_proj_reg();
++    if (reg < 0)
++        reg = g.proj_reg;
++    if (reg < 0 || reg + 3 >= NV2A_VS_MAX_CONSTANTS)
++        return 0;
++    for (k = 0; k < 4; k++)
++        memcpy(m + k * 4, d3d8_vsh_constant(reg + k), 4 * sizeof(float));
++    hp = d3d8_vsh_hor_plus_for_draw();
++    for (k = 0; k < 4; k++)
++        m[k] *= hp;
++    for (i = 0; i < 3; i++)
++        mw[i] = m[12 + i];
++    ww = mw[0] * mw[0] + mw[1] * mw[1] + mw[2] * mw[2];
++    if (ww < 1e-12)
++        return 0;
++    pxz = (m[0] * mw[0] + m[1] * mw[1] + m[2] * mw[2]) / ww;
++    pyz = (m[4] * mw[0] + m[5] * mw[1] + m[6] * mw[2]) / ww;
++    for (i = 0; i < 3; i++) {
++        kx[i] = m[0 + i] - pxz * mw[i];
++        ky[i] = m[4 + i] - pyz * mw[i];
++    }
++    p00 = sqrt((kx[0] * kx[0] + kx[1] * kx[1] + kx[2] * kx[2]) / ww);
++    p11 = sqrt((ky[0] * ky[0] + ky[1] * ky[1] + ky[2] * ky[2]) / ww);
++    if (p00 < 1e-6 || p11 < 1e-6)
++        return 0;
++    out[0] = (float)p00;
++    out[1] = (float)p11;
++    out[2] = (float)pxz;
++    out[3] = (float)pyz;
++    return 1;
++}
++
++/* A draw with the water program left as the title draws it, and why: said
++ * for the first few. */
++static int not_water(const char *why)
++{
++    static int said;
++
++    if (said++ < 4)
++        fprintf(stderr, "D3D8: water: a draw with the water program is drawn as the title "
++                "draws it: %s\n", why);
++    return 0;
++}
++
++int d3d8_water_prepare_draw(DWORD handle, int is_program)
++{
++    const DWORD *rs;
++    RhiImage *target;
++    RhiImageDesc d;
++    WaterConstants *k;
++    struct timespec now;
++    float cam[4];
++    int was;
++
++    read_settings();
++    was = g.prev_water;
++    g.prev_water = 0;
++    if (g.strength <= 0.0 || !g.program || !is_program || !program_is_water(handle))
++        return 0;
++    rs = d3d8_GetRenderStates();
++    if (!rs || !rs[D3DRS_ALPHABLENDENABLE] || rs[D3DRS_SRCBLEND] != 5u /* SRCALPHA */ ||
++        rs[D3DRS_DESTBLEND] != 6u /* INVSRCALPHA */)
++        return not_water("its blend is not SRCALPHA, INVSRCALPHA");
++    if (!(target = d3d8_GetSceneTargetForDraw()))
++        return not_water("it is not drawn into the frame's scene");
++    if (!camera(cam))
++        return not_water("its projection is not a perspective one");
++    if (!create())
++        return 0;
++    rhi_image_get_desc(target, &d);
++    if (d.type != RHI_IMAGE_2D || (d.samples && d.samples > 1) || d.cube ||
++        !copy_get(d.width, d.height, d.format))
++        return 0;
++    (void)was;
++    {
++        if (rhi_image_copy(g.copy, target) != 0) {
++            static int said;
++            if (!said++)
++                fprintf(stderr, "D3D8: water: the scene could not be copied; drawn as the "
++                        "title draws it\n");
++            return 0;
++        }
++        g.copied_from = target;
++        g.copies++;
++    }
++
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    k = (WaterConstants *)rhi_buffer_map(g.cb, RHI_MAP_WRITE_DISCARD);
++    if (!k)
++        return 0;
++    k->size[0] = (float)d.width;
++    k->size[1] = (float)d.height;
++    k->size[2] = 1.0f / (float)d.width;
++    k->size[3] = 1.0f / (float)d.height;
++    memcpy(k->cam, cam, sizeof cam);
++    k->params[0] = (float)fmod((double)(now.tv_sec - g.t0.tv_sec) +
++                               (double)(now.tv_nsec - g.t0.tv_nsec) * 1e-9, 3600.0);
++    k->params[1] = (float)g.strength;
++    k->params[2] = (float)g.debug;   /* RECOMP_D3D8_WATER_DEBUG: 1 the scene behind, 2 the title's colour */
++    k->params[3] = 0.0f;
++    rhi_buffer_unmap(g.cb);
++    rhi_set_uniform_buffers(RHI_STAGE_PIXEL, WATER_CB_SLOT, 1, &g.cb);
++    rhi_set_textures(WATER_SLOT, 1, &g.srv);
++    rhi_set_samplers(WATER_SLOT, 1, &g.linear);
++    g.prev_water = 1;
++    if (g.draws++ == 0)
++        fprintf(stderr, "D3D8: water: first water draw (%ux%u scene)\n", d.width, d.height);
++    return 1;
++}

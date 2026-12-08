@@ -1,0 +1,18 @@
+--- a/titles/catinthehat/src/main.c
++++ b/titles/catinthehat/src/main.c
+@@ -591,6 +591,15 @@
+         cith_widescreen_init();
+     }
+ 
++    /* Step 5d: movies. The game's own XMV decoder plays every movie that has
++     * no replacement in a RECOMP_MODS folder (<mod>/FMV/<name>.mp4); the five
++     * XMV entry points are bound in config/extra_symbols/56550028.json only so
++     * that a replacement can be played instead. */
++    {
++        extern void xbox_XMVUseTitleDecoder(int on);
++        xbox_XMVUseTitleDecoder(1);
++    }
++
+     /* Step 6: Initialize stack */
+     g_esp = XBOX_STACK_TOP;
+ 

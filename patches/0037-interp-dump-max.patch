@@ -1,0 +1,39 @@
+Frame interpolation: RECOMP_INTERP_DUMP_MAX sets how many in-betweens are dumped
+
+RECOMP_INTERP_DUMP stopped after 24 pictures, too few to watch a second of
+play for a flicker. RECOMP_INTERP_DUMP_MAX=<n> raises it; without it, 24 as
+before. Diagnostic only.
+
+Applies on top of 0035.
+
+--- a/src/hle/hle_d3d8_interp.c	2026-11-26 15:44:24
++++ b/src/hle/hle_d3d8_interp.c	2026-11-26 15:44:12
+@@ -190,7 +190,7 @@
+  * side. */
+ static const char   *g_dump_prefix;
+ static unsigned long g_dump_from, g_swaps;
+-static int           g_dumped;
++static int           g_dumped, g_dump_max = 24;   /* RECOMP_INTERP_DUMP_MAX */
+ 
+ /* For the report. */
+ static unsigned long g_frames, g_shown, g_late, g_held_2d, g_held_match, g_held_cut,
+@@ -1668,7 +1668,7 @@
+     }
+     d3d8_SetScissorWarp(NULL, 0.0, 0.0);
+     hle_d3d8_interp_replaying = 0;
+-    if (g_dump_prefix && g_swaps + 1 >= g_dump_from && g_dumped < 24) {
++    if (g_dump_prefix && g_swaps + 1 >= g_dump_from && g_dumped < g_dump_max) {
+         char path[512];
+         snprintf(path, sizeof path, "%s_i%05lu_%d.bmp", g_dump_prefix, g_swaps + 1, g_slot);
+         if (hle_d3d8_dump_back_buffer(path) == 0) {
+@@ -1943,7 +1943,10 @@
+         g_dump_prefix = NULL;
+     {
+         const char *from = getenv("RECOMP_INTERP_DUMP_FROM");
++        const char *max = getenv("RECOMP_INTERP_DUMP_MAX");
+         g_dump_from = from ? (unsigned long)atol(from) : 0;
++        if (max && atoi(max) > 0)
++            g_dump_max = atoi(max);
+     }
+     xbox_Nv2aFlipGateSetIdle(gate_idle);
+     fprintf(stderr, "[INTERP] frame interpolation: %d frames shown for each the title "

@@ -1,0 +1,59 @@
+Texture mirror: an object of any type is read by its Format, Size and Data
+
+Cat in the Hat, played from the player's saved game at 4x with the HD pack,
+showed flat squares in the pickups' colours over the collectible swirls. The
+session's log counts 40,788 binds "skipped, not a texture" over 17 minutes,
+one or two a frame from the moment Boiler loaded; a skipped bind samples the
+1x1 white placeholder, which the pickup's vertex colour tints. Scripted runs
+(new game, the player's save loaded, level revisited) never bind such an
+object and show no squares, so this is NOT reproduced here.
+
+The NV2A knows nothing of an object's Common word: it samples what Format,
+Size and Data describe. read_layout already took surfaces for that reason; it
+now takes any type, and the checks after it (dimensions, format, range) still
+refuse what does not describe a texture. Each such object is named once in
+the log with its fields. RECOMP_HLE_D3D8_TEX_ANY_TYPE=0 refuses them as
+before.
+
+Status: unverified against the fault (needs the player's session; the log
+line "[HLE-D3D8] shadow texture bind of ..." names the object when it
+happens). No change in scripted runs (q-any1: same picture, 0 skips). Shared
+code: needs a Windows regression before going upstream.
+
+--- a/src/hle/hle_d3d8_texture.c	2026-11-26 16:00:18
++++ b/src/hle/hle_d3d8_texture.c	2026-11-26 16:00:18
+@@ -289,8 +289,32 @@
+      * the run's skipped binds. */
+     if ((common & COMMON_TYPE_MASK) != COMMON_TYPE_TEXTURE &&
+         (common & COMMON_TYPE_MASK) != COMMON_TYPE_SURFACE) {
+-        g_skip_type++;
+-        return 0;
++        /* Any other type is read the same way, as the hardware would: it
++         * knows nothing of the Common word, only Format, Size and Data, and
++         * the checks below still refuse what is not a texture's worth of
++         * those. Cat in the Hat, played from a saved game, binds one or two
++         * such objects a frame in a level (40,788 in a 17 minute session);
++         * refused, each drew the white placeholder: a flat square in the
++         * vertex colour over every pickup. Said once per object.
++         * RECOMP_HLE_D3D8_TEX_ANY_TYPE=0 refuses them as before. */
++        static uint32_t said[16];
++        static int nsaid, any = -1;
++        int k;
++        if (any < 0)
++            any = xbox_EnvSwitch("RECOMP_HLE_D3D8_TEX_ANY_TYPE", 1);
++        for (k = 0; k < nsaid && said[k] != va; k++)
++            ;
++        if (k == nsaid && nsaid < 16) {
++            said[nsaid++] = va;
++            fprintf(stderr, "[HLE-D3D8] shadow texture bind of 0x%08X, not a texture or surface "
++                    "(%s): common 0x%08X data 0x%08X lock 0x%08X format 0x%08X size 0x%08X "
++                    "(swap %lu)\n", va, any ? "read by its format and data" : "refused",
++                    common, data, obj_field(va, 8), format, size, hle_d3d8_shadow_swaps());
++        }
++        if (!any) {
++            g_skip_type++;
++            return 0;
++        }
+     }
+     if ((format & FORMAT_CUBEMAP) || ((format >> 4) & 0xF) != 2) {
+         /* Say what was refused, once per kind: a skipped bind samples the

@@ -1,0 +1,564 @@
+Frame interpolation for titles that upload one combined world-view-projection
+matrix per draw (The Cat in the Hat): each recorded draw keeps its own matrix and
+the redraw blends it toward the same draw's matrix in the frame before.
+Applies on top of 0008 (post chain). Built and run on macOS 2026-11-25; 0018 goes on top.
+
+--- a/src/d3d/d3d8_vsh.c
++++ b/src/d3d/d3d8_vsh.c
+@@ -204,6 +204,11 @@ uint32_t d3d8_vsh_bound_reads(int first, int count)
+     return mask;
+ }
+ 
++/* Whether the bound program reads constants through a0 -- a bone palette:
++ * The Cat in the Hat's matrixPaletteSkinning2. Frame interpolation holds
++ * such a draw's matrix at frame N's (interp_skinned). */
++int d3d8_vsh_bound_const_indexed(void) { return g_bound_const_indexed; }
++
+ /* For a program that writes oPos straight from an input register -- the
+  * shape every screen-space program has -- the register that input came
+  * from, so the draw path can read the positions and measure how wide the
+--- a/src/d3d/d3d8_vsh.h
++++ b/src/d3d/d3d8_vsh.h
+@@ -288,6 +288,8 @@ uint32_t d3d8_vsh_bound_reads(int first, int count);
+  * bound program reads: bit g for c[first+4g..first+4g+3]. A program that
+  * indexes through a0 is taken to read them all. */
+ uint32_t d3d8_vsh_bound_reads(int first, int count);
++/* Whether the bound program reads constants through a0 (a bone palette). */
++int d3d8_vsh_bound_const_indexed(void);
+ 
+ /* The input register the bound program copies oPos from, or -1; and where
+  * a register sits in the vertex, per that program's own declaration.
+--- a/src/hle/hle_d3d8_interp.c
++++ b/src/hle/hle_d3d8_interp.c
+@@ -102,6 +102,10 @@ typedef struct {
+     int cut;                                     /* matched, but a matrix jumped */
+     int reads_proj;                              /* its program reads the projection */
+     uint32_t groups;                             /* the affine matrices it reads */
++    int wvp_reg;                                 /* per-program mode: the register its
++                                                  * program writes oPos from, or -1 */
++    int wvp_ok;                                  /* its world-view-projection blends */
++    int wvp_hold;                                /* skinned: held at N's (interp_skinned) */
+ } InterpDraw;
+ 
+ typedef struct {
+@@ -135,6 +139,25 @@ static int        g_ref_draw = -1;               /* wh
+ static Prepared  *g_prep;                        /* g_groups a draw of the current list */
+ static int        g_prep_cap;
+ static int        g_ref_draw = -1;               /* whose motion is the camera's */
++
++/* Per-program world-view-projection (wvp_mode). A title whose programs each
++ * transform by a combined matrix in registers of their own -- The Cat in the
++ * Hat: c[0] for the level and models, c[6] water, c[12] bubbles, c[-42]
++ * skinned characters, each the register the program writes oPos from
++ * (d3d8_vsh_bound_proj_reg) -- has no separate projection or world-view to
++ * name. Each draw keeps its own matrix, from its own register, in the
++ * projection's slot; it is split into the lens P and an affine X = P^-1 M,
++ * X blended as the affine matrices are, and put back together. */
++typedef struct {
++    double p00, p11, pxz, pyz, A, B;
++} Lens;
++static int        g_wvp;                         /* the mode is on */
++static Prepared  *g_wvp_prep;                    /* one a draw of the current list */
++static Lens      *g_wvp_lens;                    /* two a draw: N-1's, N's */
++static int        g_wvp_cap;
++static Lens       g_lens_cur, g_lens_prev;       /* the camera's, by consensus */
++static int        g_lens_cur_ok, g_lens_prev_ok;
++static const void *g_scene_target;               /* where most of the 3D went */
+ /* The frame before's 3D draws with no partner in this one, to the target the
+  * level is drawn to, and where in this list they go (fill_pass). */
+ static uint8_t   *g_orphan;
+@@ -248,11 +271,24 @@ void hle_d3d8_interp_draw(void (*fn)(const void *arg),
+      * while the draw's program is the one bound. */
+     l->draws[l->ndraws].reads_proj =
+         key->uses_proj && g_proj >= 0 && (d3d8_vsh_bound_reads(g_proj, 4) & 1u);
++    l->draws[l->ndraws].wvp_reg = -1;
++    l->draws[l->ndraws].wvp_ok = 0;
++    l->draws[l->ndraws].wvp_hold = 0;
++    if (g_wvp && key->uses_proj && g_proj >= 0) {
++        int reg = d3d8_vsh_bound_proj_reg();
++        if (reg >= 0 && reg + 3 < NV2A_VS_MAX_CONSTANTS) {
++            l->draws[l->ndraws].wvp_reg = reg;
++            l->draws[l->ndraws].reads_proj = 1;
++            l->draws[l->ndraws].wvp_hold =
++                d3d8_vsh_bound_const_indexed() && skinned_hold_setting();
++        }
++    }
+     l->draws[l->ndraws].groups =
+         key->uses_proj && g_aff_count ? d3d8_vsh_bound_reads(g_aff_first, g_aff_count) : 0;
+     r = l->regs + (size_t)l->ndraws * (size_t)g_nregs * 4;
+     if (g_proj >= 0) {
+-        memcpy(r, c + g_proj * 4, 16 * sizeof(float));
++        int from = l->draws[l->ndraws].wvp_reg >= 0 ? l->draws[l->ndraws].wvp_reg : g_proj;
++        memcpy(r, c + from * 4, 16 * sizeof(float));
+         r += 16;
+     }
+     if (g_aff_count)
+@@ -537,6 +573,12 @@ static void mul3(const double *a, const double *b, dou
+  * turns more than MAX_TURN, or one that moves more than MAX_MOVE of the
+  * distance (an object teleported, a camera cut).
+  */
++/* The least distance "half the distance" is measured against: 0 for the
++ * title's own world-view matrices; in wvp mode a fiftieth of the far
++ * plane, since X's translation is the world origin's place in view, and a
++ * camera passing near the world origin is not a cut. */
++static double g_move_floor;
++
+ static void prepare_group(Prepared *p, const float *a, const float *b, int *cut)
+ {
+     double la[9], lb[9], ia[9], ld[9], r[9], d, da, db, dt;
+@@ -586,7 +628,7 @@ static void prepare_group(Prepared *p, const float *a,
+     da = sqrt((double)a[3] * a[3] + (double)a[7] * a[7] + (double)a[11] * a[11]);
+     db = sqrt((double)b[3] * b[3] + (double)b[7] * b[7] + (double)b[11] * b[11]);
+     dt = sqrt(p->t[0] * p->t[0] + p->t[1] * p->t[1] + p->t[2] * p->t[2]);
+-    if (p->q[0] < MAX_TURN_COS || dt > MAX_MOVE * fmax(da, db) + 1e-3) {
++    if (p->q[0] < MAX_TURN_COS || dt > MAX_MOVE * fmax(fmax(da, db), g_move_floor) + 1e-3) {
+         *cut = 1;                                /* a jump, not motion */
+         return;
+     }
+@@ -640,8 +682,248 @@ static const float *regs_of(const InterpList *l, int i
+ static const float *regs_of(const InterpList *l, int i)
+ {
+     return l->regs + (size_t)i * (size_t)g_nregs * 4;
++}
++
++/* ------------------------------------------- world-view-projection (wvp) */
++
++/* RECOMP_INTERP_WVP (interp_wvp): on (the default) or off, for comparing. */
++/* RECOMP_INTERP_SKINNED (interp_skinned): what wvp mode does with a draw
++ * whose program reads a bone palette through a0. "hold" (the default) draws
++ * it with frame N's matrix. In The Cat in the Hat that matrix (c[-42]) is
++ * the camera's ViewProj alone and the character's place in the world is in
++ * its bones, so blending only the camera would leave the character at N's
++ * place seen from the in-between camera: half a frame of its own motion off
++ * on screen, every other frame -- a judder on the character the camera is
++ * following. Held, it stays where frame N put it on screen and the floor
++ * slides under it by as much instead. "camera" blends the camera. The fix
++ * for both is blending the bones (tier 3 in the design; not drafted). */
++static int skinned_hold_setting(void)
++{
++    static int hold = -1;
++    if (hold < 0) {
++        const char *v = recomp_config_lookup("RECOMP_INTERP_SKINNED", "interp_skinned");
++        hold = !(v && strcmp(v, "camera") == 0);
++    }
++    return hold;
++}
++
++static int wvp_mode_setting(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *v = recomp_config_lookup("RECOMP_INTERP_WVP", "interp_wvp");
++        on = !(v && (strcmp(v, "off") == 0 || strcmp(v, "0") == 0));
++    }
++    return on;
++}
++
++/* The lens of a combined matrix M (rows c[r..r+3], each dotted with the
++ * vertex), M = P X with X affine and P the D3DX left-handed perspective,
++ * transposed:
++ *     P00  0   Pxz  0         row w of M = row z of X
++ *     0    P11 Pyz  0         row z of M = A row w + (0, 0, 0, B)
++ *     0    0   A    B
++ *     0    0   1    0
++ * A and B are exact for any X. The focal lengths are exact when X's rows
++ * have one length (a rigid or uniformly scaled world), which the frame's
++ * consensus lens (lens_consensus) removes the need for. 1 for a
++ * perspective M of this shape; 0 otherwise -- an orthographic one (w row
++ * 0, 0, 0, 1: the shadow map's light, the HUD's camera, the composite)
++ * among them. */
++static int lens_of(const float *m, Lens *l)
++{
++    double ww = (double)m[12] * m[12] + (double)m[13] * m[13] + (double)m[14] * m[14];
++    double e = 0.0, z2 = 0.0, kx = 0.0, ky = 0.0;
++    int i;
++
++    if (ww < 1e-12)
++        return 0;
++    l->A = ((double)m[8] * m[12] + (double)m[9] * m[13] + (double)m[10] * m[14]) / ww;
++    for (i = 0; i < 3; i++) {
++        double d = m[8 + i] - l->A * m[12 + i];
++        e += d * d;
++        z2 += (double)m[8 + i] * m[8 + i];
++    }
++    if (e > 1e-8 * (z2 + 1e-12))
++        return 0;
++    l->B = m[11] - l->A * m[15];
++    l->pxz = ((double)m[0] * m[12] + (double)m[1] * m[13] + (double)m[2] * m[14]) / ww;
++    l->pyz = ((double)m[4] * m[12] + (double)m[5] * m[13] + (double)m[6] * m[14]) / ww;
++    for (i = 0; i < 3; i++) {
++        double x = m[i] - l->pxz * m[12 + i], y = m[4 + i] - l->pyz * m[12 + i];
++        kx += x * x;
++        ky += y * y;
++    }
++    /* Focal lengths as magnitudes: a mirrored lens goes into X as a
++     * mirror, which prepare_group handles (both frames mirrored: a
++     * positive determinant). */
++    l->p00 = sqrt(kx / ww);
++    l->p11 = sqrt(ky / ww);
++    return l->p00 > 1e-6 && l->p11 > 1e-6 && fabs(l->B) > 1e-12;
++}
++
++static int lens_close(const Lens *a, const Lens *b, double tol)
++{
++    return fabs(a->A - b->A) <= tol * fabs(a->A) + 1e-9 &&
++           fabs(a->B - b->B) <= tol * fabs(a->B) + 1e-9 &&
++           fabs(a->p00 - b->p00) <= tol * a->p00 && fabs(a->p11 - b->p11) <= tol * a->p11 &&
++           fabs(a->pxz - b->pxz) <= tol + 1e-6 && fabs(a->pyz - b->pyz) <= tol + 1e-6;
++}
++
++/* The camera's lens in a list: the one most of its perspective draws to the
++ * scene target agree on (the level's, drawn with an identity world). */
++static int lens_consensus(const InterpList *l, Lens *out)
++{
++    enum { N = 48 };
++    Lens c[N];
++    double w[N];
++    int n = 0, i, j, best = -1;
++    double best_w = 0.0;
++
++    for (i = 0; i < l->ndraws && n < N; i++) {
++        const InterpDraw *d = &l->draws[i];
++        if (d->wvp_reg < 0 || d->key.target != g_scene_target)
++            continue;
++        if (lens_of(regs_of(l, i), &c[n]))
++            w[n++] = d->key.prims;
++    }
++    for (i = 0; i < n; i++) {
++        double sum = 0.0;
++        for (j = 0; j < n; j++)
++            if (lens_close(&c[i], &c[j], 1e-4))
++                sum += w[j];
++        if (sum > best_w) {
++            best_w = sum;
++            best = i;
++        }
++    }
++    if (best < 0)
++        return 0;
++    *out = c[best];
++    return 1;
++}
++
++/* X = P^-1 M, with the lens given (A and B checked against M's own). 0 if
++ * M is not that lens's. */
++static int wvp_split(const float *m, const Lens *cam, float *x)
++{
++    Lens own;
++    const Lens *l;
++    int i;
++
++    if (!lens_of(m, &own))
++        return 0;
++    l = (cam && fabs(own.A - cam->A) <= 1e-4 * fabs(cam->A) &&
++         fabs(own.B - cam->B) <= 1e-4 * fabs(cam->B)) ? cam : &own;
++    for (i = 0; i < 4; i++) {
++        x[0 + i] = (float)((m[0 + i] - l->pxz * m[12 + i]) / l->p00);
++        x[4 + i] = (float)((m[4 + i] - l->pyz * m[12 + i]) / l->p11);
++        x[8 + i] = m[12 + i];
++    }
++    x[12] = 0.0f;
++    x[13] = 0.0f;
++    x[14] = 0.0f;
++    x[15] = 1.0f;
++    return 1 + (l == cam);
++}
++
++static void wvp_join(const Lens *l, const float *x, float *m)
++{
++    int i;
++
++    for (i = 0; i < 4; i++) {
++        m[0 + i]  = (float)(l->p00 * x[0 + i] + l->pxz * x[8 + i]);
++        m[4 + i]  = (float)(l->p11 * x[4 + i] + l->pyz * x[8 + i]);
++        m[8 + i]  = (float)(l->A * x[8 + i] + (i == 3 ? l->B : 0.0));
++        m[12 + i] = x[8 + i];
++    }
++}
++
++static void lens_blend(const Lens *a, const Lens *b, double t, Lens *out)
++{
++    out->p00 = a->p00 + (b->p00 - a->p00) * t;
++    out->p11 = a->p11 + (b->p11 - a->p11) * t;
++    out->pxz = a->pxz + (b->pxz - a->pxz) * t;
++    out->pyz = a->pyz + (b->pyz - a->pyz) * t;
++    out->A   = a->A   + (b->A   - a->A)   * t;
++    out->B   = a->B   + (b->B   - a->B)   * t;
+ }
+ 
++/* The lens a draw was split with, in this list (the camera's when it is
++ * the camera's, its own otherwise). */
++static int wvp_lens(const float *m, const Lens *cam, int cam_ok, Lens *out)
++{
++    Lens own;
++
++    if (!lens_of(m, &own))
++        return 0;
++    if (cam_ok && fabs(own.A - cam->A) <= 1e-4 * fabs(cam->A) &&
++        fabs(own.B - cam->B) <= 1e-4 * fabs(cam->B))
++        *out = *cam;
++    else
++        *out = own;
++    return 1;
++}
++
++/* Matched draw i (wvp mode): split both frames' matrices and get the motion
++ * of X ready. A lens that changed by more than a fifth -- a cut to another
++ * camera -- is a cut; less is a zoom, blended. */
++static void wvp_prepare(int i, const float *ma, const float *mb, int *cut)
++{
++    float xa[16], xb[16];
++    Lens *la = &g_wvp_lens[i * 2], *lb = &g_wvp_lens[i * 2 + 1];
++
++    g_wvp_prep[i].ok = 0;
++    if (memcmp(ma, mb, 16 * sizeof(float)) == 0)
++        return;                                  /* nothing moved */
++    if (!wvp_lens(ma, &g_lens_prev, g_lens_prev_ok, la) ||
++        !wvp_lens(mb, &g_lens_cur, g_lens_cur_ok, lb))
++        return;                                  /* orthographic, or not a lens: N's */
++    if (!lens_close(la, lb, 0.2)) {
++        *cut = 1;
++        return;
++    }
++    wvp_split(ma, la, xa);
++    wvp_split(mb, lb, xb);
++    g_move_floor = fabs(lb->A - 1.0) > 1e-9 ? 0.02 * fabs(lb->B / (1.0 - lb->A)) : 0.0;
++    prepare_group(&g_wvp_prep[i], xa, xb, cut);
++    g_move_floor = 0.0;
++}
++
++/* The 3D target: where most of the frame's perspective primitives went. */
++static const void *scene_target_of(const InterpList *l)
++{
++    enum { N = 8 };
++    const void *t[N];
++    double w[N];
++    int n = 0, i, j, best = 0;
++
++    for (i = 0; i < l->ndraws; i++) {
++        const InterpDraw *d = &l->draws[i];
++        if (d->wvp_reg < 0)
++            continue;
++        for (j = 0; j < n && t[j] != d->key.target; j++)
++            ;
++        if (j == n) {
++            if (n == N)
++                continue;
++            t[n] = d->key.target;
++            w[n++] = 0.0;
++        }
++        w[j] += d->key.prims;
++    }
++    for (j = 1; j < n; j++)
++        if (w[j] > w[best])
++            best = j;
++    return n ? t[best] : NULL;
++}
++
++/* The reference draw's prepared motion, either mode. */
++static const Prepared *ref_prep(void)
++{
++    return g_wvp ? &g_wvp_prep[g_ref_draw] : &g_prep[g_ref_draw * g_groups];
++}
++
+ /* Match frame N (the list kept) to N-1 and get every matched 3D draw's
+  * matrices ready; decide whether the frame can be interpolated. */
+ static int prepare_frame(void)
+@@ -672,7 +954,25 @@ static int prepare_frame(void)
+         g_prep = p;
+         g_prep_cap = n;
+     }
++    if (g_wvp && cur->ndraws > g_wvp_cap) {
++        int n = cur->ndraws * 2;
++        Prepared *p = (Prepared *)realloc(g_wvp_prep, (size_t)n * sizeof *p);
++        Lens *l = p ? (Lens *)realloc(g_wvp_lens, (size_t)n * 2 * sizeof *l) : NULL;
++        if (p)
++            g_wvp_prep = p;
++        if (!p || !l) {
++            g_held_other++;
++            return 0;
++        }
++        g_wvp_lens = l;
++        g_wvp_cap = n;
++    }
+     match_frames(cur, prev);
++    if (g_wvp) {
++        g_scene_target = scene_target_of(cur);
++        g_lens_cur_ok = lens_consensus(cur, &g_lens_cur);
++        g_lens_prev_ok = lens_consensus(prev, &g_lens_prev);
++    }
+     for (i = 0; i < cur->ndraws; i++) {
+         InterpDraw *d = &cur->draws[i];
+ 
+@@ -682,6 +982,17 @@ static int prepare_frame(void)
+         if (d->match < 0)
+             continue;
+         matched += d->key.prims;
++        /* wvp mode: only the 3D target's draws move. A shadow map (its own
++         * target, the light's orthographic camera) is drawn as N drew it,
++         * so it stays the one the receivers' texture matrices were made
++         * for; orthographic draws -- the HUD's 3D pieces, the composite --
++         * are N's too (wvp_prepare). */
++        d->wvp_ok = 0;
++        if (g_wvp && d->wvp_reg >= 0 && !d->wvp_hold && d->key.target == g_scene_target &&
++            prev->draws[d->match].wvp_reg == d->wvp_reg) {
++            wvp_prepare(i, regs_of(prev, d->match), regs_of(cur, i), &d->cut);
++            d->wvp_ok = g_wvp_prep[i].ok;
++        }
+         {
+             const float *a = regs_of(prev, d->match) + (g_proj >= 0 ? 16 : 0);
+             const float *b = regs_of(cur, i) + (g_proj >= 0 ? 16 : 0);
+@@ -766,17 +1077,19 @@ static int prepare_frame(void)
+                 cand_cap = cur->ndraws * 2;
+             }
+         }
+-        for (i = 0; g_groups && cand && i < cur->ndraws && i < cand_cap; i++) {
++        for (i = 0; (g_groups || g_wvp) && cand && i < cur->ndraws && i < cand_cap; i++) {
+             const InterpDraw *d = &cur->draws[i];
+-            if (d->key.uses_proj && d->tier == 1 && !d->cut && (d->groups & 1u) &&
+-                g_prep[i * g_groups].ok)
++            if (g_wvp ? (d->key.uses_proj && d->tier == 1 && !d->cut && d->wvp_ok &&
++                         d->key.target == g_scene_target)
++                      : (d->key.uses_proj && d->tier == 1 && !d->cut && (d->groups & 1u) &&
++                         g_prep[i * g_groups].ok))
+                 cand[n++] = i;
+         }
+         for (a = 0; a < n; a++) {
+-            const Prepared *pa = &g_prep[cand[a] * g_groups];
++            const Prepared *pa = g_wvp ? &g_wvp_prep[cand[a]] : &g_prep[cand[a] * g_groups];
+             double agree = 0.0;
+             for (b = 0; b < n; b++) {
+-                const Prepared *pb = &g_prep[cand[b] * g_groups];
++                const Prepared *pb = g_wvp ? &g_wvp_prep[cand[b]] : &g_prep[cand[b] * g_groups];
+                 double dot = pa->q[0] * pb->q[0] + pa->q[1] * pb->q[1] + pa->q[2] * pb->q[2] +
+                              pa->q[3] * pb->q[3];
+                 if (fabs(dot) > 0.99999)         /* within half a degree */
+@@ -920,6 +1233,43 @@ static void set_draw_registers(int i, double a)
+     int g, k;
+ 
+     memcpy(out, b, (size_t)g_nregs * 4 * sizeof(float));
++    if (g_wvp && d->wvp_reg >= 0) {
++        /* Its own matrix, blended in two parts: X by its motion, the lens
++         * linearly. Unmatched, on the 3D target: moved as the camera moved
++         * (camera_back), so what only N sees keeps up with the rest. */
++        float x[16];
++        Lens l;
++
++        if (blend && d->wvp_ok) {
++            lens_blend(&g_wvp_lens[i * 2], &g_wvp_lens[i * 2 + 1], a, &l);
++            blend_group(&g_wvp_prep[i], a, x);
++            wvp_join(&l, x, out);
++        } else if (!blend && g_cam_back_ok && d->match < 0 && g_ref_draw >= 0 &&
++                   !d->wvp_hold && d->key.target == g_scene_target &&
++                   wvp_lens(b, &g_lens_cur, g_lens_cur_ok, &l) && wvp_split(b, &l, x)) {
++            float y[16];
++            int r;
++            for (r = 0; r < 3; r++)
++                for (k = 0; k < 4; k++)
++                    y[r * 4 + k] = (float)(g_cam_back[r * 4 + 0] * x[0 * 4 + k] +
++                                           g_cam_back[r * 4 + 1] * x[1 * 4 + k] +
++                                           g_cam_back[r * 4 + 2] * x[2 * 4 + k] +
++                                           (k == 3 ? g_cam_back[r * 4 + 3] : 0.0));
++            y[12] = 0.0f; y[13] = 0.0f; y[14] = 0.0f; y[15] = 1.0f;
++            wvp_join(&l, y, out);
++        }
++        d3d8_vsh_set_constant(d->wvp_reg, out, 4);
++        if (g_aff_count) {
++            if (blend)
++                for (g = 0; g < g_groups; g++) {
++                    const Prepared *p = &g_prep[i * g_groups + g];
++                    if (p->ok)
++                        blend_group(p, a, out + 16 + g * 16);
++                }
++            d3d8_vsh_set_constant(g_aff_first, out + 16, g_aff_count);
++        }
++        return;
++    }
+     if (!blend && g_cam_back_ok && d->key.uses_proj && d->match < 0 && g_ref_draw >= 0 &&
+         d->key.target == cur->draws[g_ref_draw].key.target) {
+         float *o = out + (g_proj >= 0 ? 16 : 0);
+@@ -999,7 +1349,7 @@ static void fill_pass(double a, size_t upto, const dou
+ static void fill_pass(double a, size_t upto, const double *turn_n, double sx, double sy)
+ {
+     InterpList *cur = &g_list[g_cur], *prev = &g_list[g_cur ^ 1];
+-    const Prepared *ref = &g_prep[g_ref_draw * g_groups];
++    const Prepared *ref = ref_prep();
+     double ra[9];
+     size_t off;
+ 
+@@ -1017,6 +1367,20 @@ static void fill_pass(double a, size_t upto, const dou
+                 int g;
+ 
+                 memcpy(out, b, (size_t)g_nregs * 4 * sizeof(float));
++                if (g_wvp && d->wvp_reg >= 0) {
++                    /* The older camera's draw, moved a of the way on. */
++                    float x[16], y[16];
++                    Lens l;
++                    if (wvp_lens(b, &g_lens_prev, g_lens_prev_ok, &l) && wvp_split(b, &l, x)) {
++                        camera_motion_apply(ref, a, x, y);
++                        wvp_join(&l, y, out);
++                    }
++                    d3d8_vsh_set_constant(d->wvp_reg, out, 4);
++                    h->fn(arg);
++                    d3d8_vsh_set_constant(d->wvp_reg, b, 4);
++                    off += sizeof(op_header) + INTERP_ALIGN(h->size);
++                    continue;
++                }
+                 for (g = 0; g < g_groups; g++)
+                     if (((d->groups >> g) & 1u) && is_affine(b + (g_proj >= 0 ? 16 : 0) + g * 16))
+                         camera_motion_apply(ref, a, b + (g_proj >= 0 ? 16 : 0) + g * 16,
+@@ -1090,7 +1454,7 @@ static void redraw(double a)
+     /* The camera's turn from N to this frame, for the scissors: the
+      * reference piece's motion a of the way, less all of it. */
+     if (g_ref_draw >= 0 && g_proj >= 0 && g_ref_draw < cur->ndraws) {
+-        const Prepared *p = &g_prep[g_ref_draw * g_groups];
++        const Prepared *p = ref_prep();
+         const float *pr = regs_of(cur, g_ref_draw);
+         double ra[9], rd[9];
+         int i, j;
+@@ -1103,6 +1467,10 @@ static void redraw(double a)
+                                   ra[i * 3 + 2] * rd[j * 3 + 2];
+         sx = fabs((double)pr[0]);
+         sy = fabs((double)pr[5]);
++        if (g_wvp && g_lens_cur_ok) {            /* the lens, not the combined matrix */
++            sx = g_lens_cur.p00;
++            sy = g_lens_cur.p11;
++        }
+         warped = 1;
+         d3d8_SetScissorWarp(turn, sx, sy);
+         camera_back(p, a);
+@@ -1114,6 +1482,10 @@ static void redraw(double a)
+         if (h->draw >= 0)
+             set_draw_registers(h->draw, a);
+         h->fn(h->size ? (const void *)(h + 1) : NULL);
++        /* wvp mode: the draw's own register back to N's, as the list has
++         * it, before anything else reads it for something else. */
++        if (h->draw >= 0 && g_wvp && cur->draws[h->draw].wvp_reg >= 0)
++            d3d8_vsh_set_constant(cur->draws[h->draw].wvp_reg, regs_of(cur, h->draw), 4);
+         if (warped && g_orphans && (long long)off == g_inject_off && !fill_off())
+             fill_pass(a, off, turn, sx, sy);
+         off += sizeof(op_header) + INTERP_ALIGN(h->size);
+@@ -1238,6 +1610,11 @@ static void follow_registers(void)
+     g_proj = proj;
+     g_aff_first = first;
+     g_aff_count = count;
++    /* Per-program matrices: whenever there is a projection register to
++     * follow and the setting allows. The title's declared projection
++     * registers (recomp_title_widescreen REGISTER ...) are what
++     * d3d8_vsh_bound_proj_reg finds per program. */
++    g_wvp = proj >= 0 && wvp_mode_setting();
+     g_groups = count / 4;
+     g_nregs = (proj >= 0 ? 4 : 0) + count;
+     list_retire(&g_list[0]);
+@@ -1253,8 +1630,9 @@ static void follow_registers(void)
+         }
+     }
+     fprintf(stderr, "[INTERP] blending c%d-c%d as the projection, %s%d affine "
+-            "matrices from c%d\n", proj, proj + 3, proj < 0 ? "(none) " : "",
+-            g_groups, first);
++            "matrices from c%d%s\n", proj, proj + 3, proj < 0 ? "(none) " : "",
++            g_groups, first, g_wvp ? "; each program's own oPos matrix, split into "
++            "lens and motion (interp_wvp)" : "");
+     fflush(stderr);
+ }
+ 

@@ -1,0 +1,77 @@
+diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
+index 9229a7a..504bf66 100644
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -1487,6 +1487,62 @@ NTSTATUS __stdcall xbox_NtReadFile(
+     return STATUS_SUCCESS;
+ }
+ 
++/* Empty `dir` (not the folder itself), depth first. */
++static void empty_host_dir(const char *dir, int depth)
++{
++    DIR *d;
++    struct dirent *e;
++    char p[MAX_PATH];
++    struct stat st;
++
++    if (depth > 8 || !(d = opendir(dir)))
++        return;
++    while ((e = readdir(d)) != NULL) {
++        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
++            continue;
++        if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p)
++            continue;
++        if (lstat(p, &st) != 0)
++            continue;
++        if (S_ISDIR(st.st_mode)) {
++            empty_host_dir(p, depth + 1);
++            rmdir(p);
++        } else {
++            unlink(p);
++        }
++    }
++    closedir(d);
++}
++
++/* A cache partition the title has just formatted. XAPI's utility-drive mount
++ * formats one of Partition3-5 by writing a FATX superblock at its start, and
++ * on the console that leaves the drive empty. Here the format lands in the
++ * partition image, but the drive's files (Z:) are a folder of their own
++ * (kernel_path.c: <save_dir>/Cache/<title id>), which kept the last session's
++ * files. The Cat in the Hat then failed to create Z:\Clock.xwb (it creates
++ * with FILE_CREATE, so an old copy is a collision) and showed its "problem
++ * with the disc" screen. So the format empties that folder too. */
++static void cache_format_seen(HANDLE h, const void *buf, ULONG len, LONGLONG offset)
++{
++    const char *img = w32_handle_path(h);
++    const char *base;
++    char dir[MAX_PATH];
++
++    if (offset != 0 || len < 12u || !buf || !img)
++        return;
++    if (!fatx_superblock_spc((const unsigned char *)buf))
++        return;
++    base = strrchr(img, '/');
++    base = base ? base + 1 : img;
++    if (strcmp(base, "Partition3.img") != 0 && strcmp(base, "Partition4.img") != 0 &&
++        strcmp(base, "Partition5.img") != 0)
++        return;
++    if (!xbox_translate_path("Z:\\", dir, sizeof dir) || !dir[0])
++        return;
++    empty_host_dir(dir, 0);
++    fprintf(stderr, "  [FILE] %s formatted: emptied the cache drive %s\n", base, dir);
++}
++
+ NTSTATUS __stdcall xbox_NtWriteFile(
+     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
+     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
+@@ -1496,6 +1552,9 @@ NTSTATUS __stdcall xbox_NtWriteFile(
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (ByteOffset)
++        cache_format_seen(FileHandle, Buffer, Length, ByteOffset->QuadPart);
++
+     int fd = w32_handle_fd(FileHandle);
+     if (fd < 0) {
+         IoStatusBlock->Status = STATUS_INVALID_HANDLE;

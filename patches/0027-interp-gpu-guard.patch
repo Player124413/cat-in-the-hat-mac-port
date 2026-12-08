@@ -1,0 +1,377 @@
+Frame interpolation holds its in-between frames when the GPU has no room for them.
+
+At resolution_scale 4 with frame_interp 2, the Cat in the Hat's hall fell
+from 60 to about 47 frames a second, and two thirds of the in-betweens were
+dropped anyway. The flip gate decides whether a redraw fits from the CPU
+time it measures (g_redraw_est), and an in-between at 2560x1920 costs the
+GPU about as much as the title's own frame: the two did not fit in a 16.7 ms
+period, and the title's frame waited behind the redraw.
+
+  - rhi_gpu_time_take (rhi.h): the GPU time of command buffers finished
+    since the last call. Vulkan writes a timestamp at each frame slot's
+    command buffer start and end and reads them when the slot comes round
+    again. NULL in the backend table (D3D11, Metal) means "cannot time".
+  - hle_d3d8_interp.c, the GPU guard: GPU time is summed over 8 title
+    frames, divided by the frames drawn in that time (title frames and
+    redraws), and multiplied by the frames a period needs. Above 90% of the
+    period the in-betweens are held; under 78% they come back. Held frames
+    count as "GPU full" in the [INTERP] report, and a new [INTERP] GPU: line
+    gives the need and how often it switched. RECOMP_INTERP_GPU_GUARD=0
+    turns it off.
+  - d3d8_replay: RECOMP_REPLAY_GPU_TIME=1 prints the GPU time of the loops.
+
+src/d3d/rhi_backend.h, rhi.h, rhi.c, rhi_vulkan.c, src/hle/hle_d3d8_interp.c,
+src/replay/d3d8_replay.c. Applies on top of 0001-0026.
+
+Verified 2026-11-26 on macOS (MoltenVK), run wash6-guard at the play/
+settings (4x, widescreen, post chain, HD textures, frame_interp 2): in the
+hall the guard measured 22-30 ms of GPU a period and held the in-betweens,
+and the title ran 58-60 frames a second (it ran ~47 with every in-between
+attempted); in the Wishy Washy level it measured 3-13 ms, drew 275-296
+in-betweens every 300 frames and ran 59-60. In replay the GPU time stayed
+below the wall time of each loop.
+Shared runtime code: needs the Windows TS2/BLiNX regression before upstream
+(on D3D11 the guard is off, so nothing there should change).
+
+--- a/src/d3d/rhi_backend.h
++++ b/src/d3d/rhi_backend.h
+@@ -85,6 +85,8 @@
+     int  (*occlusion_begin)(void);
+     void (*occlusion_end)(RhiOcclusion *);
+     int  (*occlusion_result)(const RhiOcclusion *, uint64_t *);
++    /* After the occlusion calls for the same reason: NULL is "cannot time". */
++    int  (*gpu_time_take)(double *ms, uint32_t *buffers);
+ } RhiBackend;
+ 
+ extern const RhiBackend rhi_d3d11_backend;
+--- a/src/d3d/rhi.h
++++ b/src/d3d/rhi.h
+@@ -474,6 +474,19 @@
+ void rhi_clear_color(RhiView *v, const float rgba[4]);
+ void rhi_clear_depth(RhiView *v, uint32_t flags, float depth, uint8_t stencil);
+ 
++/* ---- GPU time --------------------------------------------------------------------- */
++
++/* The GPU time spent on command buffers that finished since the last call, in
++ * milliseconds, and how many there were. Timed from a timestamp at each
++ * command buffer's start to one at its end, so the time between them -- the
++ * GPU waiting on the CPU or the display -- is not counted. Results arrive a
++ * frame or two late (a buffer is read when its slot is reused). Returns 0, or
++ * -1 when the backend cannot time (D3D11 and Metal for now, or a queue with
++ * no timestamps); then *ms and *buffers are left alone. The frame
++ * interpolation uses it to hold in-between frames the GPU has no room for
++ * (hle_d3d8_interp.c). */
++int         rhi_gpu_time_take(double *ms, uint32_t *buffers);
++
+ /* ---- occlusion counting --------------------------------------------------------- */
+ 
+ /* Samples that pass the depth and stencil tests, counted over the draws made
+--- a/src/d3d/rhi.c
++++ b/src/d3d/rhi.c
+@@ -139,6 +139,13 @@
+         g_rhi->occlusion_end(out);
+ }
+ 
++int rhi_gpu_time_take(double *ms, uint32_t *buffers)
++{
++    if (!g_rhi || !g_rhi->gpu_time_take)
++        return -1;
++    return g_rhi->gpu_time_take(ms, buffers);
++}
++
+ int rhi_occlusion_result(const RhiOcclusion *t, uint64_t *samples)
+ {
+     return g_rhi->occlusion_result ? g_rhi->occlusion_result(t, samples) : -1;
+--- a/src/d3d/rhi_vulkan.c
++++ b/src/d3d/rhi_vulkan.c
+@@ -198,6 +198,7 @@
+     VkSemaphore     acquire;
+     uint64_t        last_serial;
+     Ring            ring;
++    int             ts_pending;         /* its two timestamps are written, not read */
+ } Frame;
+ 
+ enum { T_BUFFER, T_IMAGE, T_VIEW, T_SAMPLER, T_MODULE };
+@@ -327,6 +328,15 @@
+     VkQueryPool      occl_pool;
+     uint32_t         occl_next, occl_first, occl_gen;
+     int              occl_counting, occl_overflow;
++
++    /* GPU time (rhi_gpu_time_take): two timestamps a frame slot, at its
++     * command buffer's start and end, read when the slot is next begun (its
++     * submission has finished by then) and added up here. */
++    VkQueryPool      ts_pool;
++    double           ts_ns_per_tick;
++    uint64_t         ts_mask;
++    double           ts_ms_acc;
++    uint32_t         ts_buffers_acc;
+ } V;
+ 
+ static struct {
+@@ -635,9 +645,23 @@
+     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+ 
+     wait_serial(f->last_serial);
++    if (V.ts_pool && f->ts_pending) {
++        uint64_t t[2];
++        if (vkGetQueryPoolResults(V.dev, V.ts_pool, V.fi * 2u, 2, sizeof t, t, sizeof t[0],
++                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
++            uint64_t d = (t[1] - t[0]) & V.ts_mask;
++            V.ts_ms_acc += (double)d * V.ts_ns_per_tick / 1.0e6;
++            V.ts_buffers_acc++;
++        }
++        f->ts_pending = 0;
++    }
+     vkResetCommandPool(V.dev, f->pool, 0);
+     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+     vkBeginCommandBuffer(f->cmd, &bi);
++    if (V.ts_pool) {
++        vkResetQueryPool(V.dev, V.ts_pool, V.fi * 2u, 2);
++        vkCmdWriteTimestamp2(f->cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, V.ts_pool, V.fi * 2u);
++    }
+     V.recording = 1;
+     V.rendering = 0;
+     V.cur_pipe = VK_NULL_HANDLE;
+@@ -664,6 +688,11 @@
+     if (!V.recording)
+         begin_recording();
+     end_rendering();
++    if (V.ts_pool) {
++        vkCmdWriteTimestamp2(f->cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, V.ts_pool,
++                             V.fi * 2u + 1u);
++        f->ts_pending = 1;
++    }
+     vkEndCommandBuffer(f->cmd);
+     ring_flush(&f->ring);
+ 
+@@ -1688,6 +1717,22 @@
+     if (!V.occl_pool)
+         fprintf(stderr, "[RHI] vulkan: no host query reset on %s; visibility tests are not "
+                         "counted\n", V.props.deviceName);
++    {
++        VkQueueFamilyProperties qp[16];
++        uint32_t nq = 16;
++        vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &nq, qp);
++        if (V.feat_query_reset && V.qfamily < nq && qp[V.qfamily].timestampValidBits &&
++            V.props.limits.timestampPeriod > 0.0f) {
++            VkQueryPoolCreateInfo qci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
++            uint32_t bits = qp[V.qfamily].timestampValidBits;
++            qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
++            qci.queryCount = FRAMES * 2u;
++            if (vkCreateQueryPool(V.dev, &qci, NULL, &V.ts_pool) != VK_SUCCESS)
++                V.ts_pool = VK_NULL_HANDLE;
++            V.ts_ns_per_tick = V.props.limits.timestampPeriod;
++            V.ts_mask = bits >= 64 ? ~0ull : ((1ull << bits) - 1ull);
++        }
++    }
+     return 0;
+ }
+ 
+@@ -1974,6 +2019,7 @@
+     if (SC.sc) vkDestroySwapchainKHR(V.dev, SC.sc, NULL);
+     vkDestroySemaphore(V.dev, V.timeline, NULL);
+     if (V.occl_pool) vkDestroyQueryPool(V.dev, V.occl_pool, NULL);
++    if (V.ts_pool) vkDestroyQueryPool(V.dev, V.ts_pool, NULL);
+     pcache_save();
+     vkDestroyPipelineCache(V.dev, V.pcache, NULL);
+     vkDestroyPipelineLayout(V.dev, V.pipe_layout, NULL);
+@@ -4095,6 +4141,17 @@
+     out->count = V.occl_next - V.occl_first;
+     out->generation = V.occl_overflow ? ~V.occl_gen : V.occl_gen;
+     V.occl_counting = 0;
++}
++
++static int v_gpu_time_take(double *ms, uint32_t *buffers)
++{
++    if (!V.ts_pool)
++        return -1;
++    if (ms) *ms = V.ts_ms_acc;
++    if (buffers) *buffers = V.ts_buffers_acc;
++    V.ts_ms_acc = 0.0;
++    V.ts_buffers_acc = 0;
++    return 0;
+ }
+ 
+ static int v_occlusion_result(const RhiOcclusion *t, uint64_t *samples)
+@@ -4140,6 +4197,7 @@
+     v_set_raster_state, v_draw, v_draw_indexed, v_clear_color, v_clear_depth,
+     v_image_copy,
+     v_occlusion_begin, v_occlusion_end, v_occlusion_result,
++    v_gpu_time_take,
+ };
+ 
+ #endif /* RHI_HAVE_VULKAN */
+--- a/src/hle/hle_d3d8_interp.c
++++ b/src/hle/hle_d3d8_interp.c
+@@ -70,6 +70,7 @@
+ #include "d3d8_internal.h"
+ #include "d3d8_vsh.h"
+ #include "hle_d3d8_record.h"
++#include "rhi.h"                         /* rhi_gpu_time_take: the GPU guard */
+ #include "recomp_config.h"
+ #include "../kernel/xbox_memory_layout.h"
+ #include "recomp_lockstep.h"   /* recomp_lockstep_tick: RECOMP_INTERP_ACCOUNT */
+@@ -197,6 +198,26 @@
+ static double        g_matched_sum, g_redraw_ms_sum, g_redraw_ms_max;
+ static double        g_alpha_sum, g_off_ms_sum, g_off_ms_max;
+ static unsigned long g_redraws, g_matched_frames;
++
++/* The GPU guard. An in-between frame is drawn on the GPU as well as the CPU,
++ * and the gate's estimate (g_redraw_est) sees only the CPU: at 4x in the
++ * Cat in the Hat's hall a redraw costs the GPU about as much as the title's
++ * own frame, the two did not fit in a period, and the title itself fell to
++ * 47 frames a second while two thirds of the in-betweens were dropped
++ * anyway. So the backend's GPU time (rhi_gpu_time_take) is added up over
++ * GPU_WINDOW title frames, divided by the frames drawn in that time (title
++ * frames and redraws, taken to cost the same) and multiplied by the frames a
++ * period would need. Above GPU_HOLD of the period the in-betweens are held,
++ * so the title keeps its 60 at the 60 it had before; below GPU_RESUME they
++ * come back. RECOMP_INTERP_GPU_GUARD=0 turns it off; a backend that cannot
++ * time the GPU leaves it off. */
++#define GPU_WINDOW 8
++#define GPU_HOLD   0.90
++#define GPU_RESUME 0.78
++static int           g_gpu_guard = -1, g_gpu_hold;
++static unsigned      g_gpu_frames;
++static unsigned long g_gpu_redrawn, g_held_gpu, g_gpu_switches;
++static double        g_gpu_ms, g_gpu_need_ms, g_gpu_need_max;
+ 
+ unsigned long hle_d3d8_interp_presents(void)
+ {
+@@ -1778,6 +1799,8 @@
+         g_frame_ok = 0;
+         if (hle_d3d8_capture_active() || hle_d3d8_movie_layer_shown())
+             g_held_other++;
++        else if (g_gpu_hold)
++            g_held_gpu++;
+         else
+             g_frame_ok = prepare_frame();
+     }
+@@ -1818,6 +1841,7 @@
+         ms = (double)(g_presented_at - a.QuadPart) * 1000.0 / (double)g_qpf;
+         g_redraw_ms_sum += ms;
+         g_redraws++;
++        g_gpu_redrawn++;
+         if (ms > g_redraw_ms_max)
+             g_redraw_ms_max = ms;
+         /* How far from its moment it reached the screen. */
+@@ -1912,6 +1936,42 @@
+     fprintf(stderr, "[INTERP] frame interpolation: %d frames shown for each the title "
+             "draws (RECOMP_FRAME_INTERP)\n", n);
+     fflush(stderr);
++}
++
++static void gpu_guard_frame(void)
++{
++    double ms = 0.0, period_ms, unit, drawn;
++    uint32_t buffers = 0;
++
++    if (g_gpu_guard < 0) {
++        const char *v = getenv("RECOMP_INTERP_GPU_GUARD");
++        g_gpu_guard = !(v && *v == '0');
++        if (g_gpu_guard && rhi_gpu_time_take(NULL, NULL) != 0) {
++            g_gpu_guard = 0;
++            fprintf(stderr, "[INTERP] GPU guard off: this renderer cannot time the GPU\n");
++        }
++    }
++    if (!g_gpu_guard || rhi_gpu_time_take(&ms, &buffers) != 0)
++        return;
++    g_gpu_ms += ms;
++    if (++g_gpu_frames < GPU_WINDOW)
++        return;
++    drawn = (double)g_gpu_frames + (double)g_gpu_redrawn;
++    unit = g_gpu_ms / drawn;
++    g_gpu_need_ms = unit * (double)g_multiple;
++    if (g_gpu_need_ms > g_gpu_need_max)
++        g_gpu_need_max = g_gpu_need_ms;
++    period_ms = 1000.0 / 60.0;
++    if (!g_gpu_hold && g_gpu_need_ms > period_ms * GPU_HOLD) {
++        g_gpu_hold = 1;
++        g_gpu_switches++;
++    } else if (g_gpu_hold && g_gpu_need_ms < period_ms * GPU_RESUME) {
++        g_gpu_hold = 0;
++        g_gpu_switches++;
++    }
++    g_gpu_ms = 0.0;
++    g_gpu_frames = 0;
++    g_gpu_redrawn = 0;
+ }
+ 
+ void hle_d3d8_interp_frame_end(void)
+@@ -1924,6 +1984,7 @@
+     g_last_present = now.QuadPart;
+     g_frames++;
+     g_swaps++;
++    gpu_guard_frame();
+     if (!g_on) {
+         if (hle_d3d8_interp_rec) {
+             hle_d3d8_interp_rec = 0;
+@@ -1948,21 +2009,28 @@
+ 
+ void hle_d3d8_interp_report(void)
+ {
+-    unsigned long held = g_held_2d + g_held_match + g_held_cut + g_held_other;
++    unsigned long held = g_held_2d + g_held_match + g_held_cut + g_held_other + g_held_gpu;
+ 
+     if (!g_multiple)
+         return;
+     fprintf(stderr, "[INTERP] %dx: %lu frames, %lu in-between shown, %lu late; held "
+-            "%lu (%lu no 3D, %lu matched too little, %lu cut, %lu other); matched "
++            "%lu (%lu no 3D, %lu matched too little, %lu cut, %lu other, %lu GPU full); matched "
+             "%.0f%% of 3D primitives; redraw %.2f ms average, %.2f worst; shown "
+             "%.2f ms from its moment on average, %.2f worst; blend %.2f average%s\n",
+             g_multiple, g_frames, g_shown, g_late, held, g_held_2d, g_held_match,
+-            g_held_cut, g_held_other,
++            g_held_cut, g_held_other, g_held_gpu,
+             g_matched_frames ? g_matched_sum * 100.0 / (double)g_matched_frames : 0.0,
+             g_redraws ? g_redraw_ms_sum / (double)g_redraws : 0.0, g_redraw_ms_max,
+             g_redraws ? g_off_ms_sum / (double)g_redraws : 0.0, g_off_ms_max,
+             g_redraws ? g_alpha_sum / (double)g_redraws : 0.0,
+             g_on ? "" : " (off)");
++    if (g_gpu_guard > 0) {
++        fprintf(stderr, "[INTERP] GPU: a period's frames need %.1f ms of GPU (worst %.1f) "
++                "against %.1f; in-betweens %s, switched %lu time(s)\n", g_gpu_need_ms,
++                g_gpu_need_max, 1000.0 / 60.0, g_gpu_hold ? "held" : "drawn", g_gpu_switches);
++        g_gpu_need_max = 0.0;
++        g_gpu_switches = 0;
++    }
+     if (g_bones_blended || g_bones_cut)
+         fprintf(stderr, "[INTERP] skinned draws: %lu with bones blended, %lu kept at "
+                 "frame N's pose (a bone jumped)\n", g_bones_blended, g_bones_cut);
+@@ -1979,7 +2047,7 @@
+     g_w_noreg = g_w_unmatched = g_w_offscene = g_w_hold = g_w_ok = g_w_cut = g_w_prevreg = 0;
+     fflush(stderr);
+     g_frames = g_shown = g_late = g_held_2d = g_held_match = g_held_cut = 0;
+-    g_held_other = 0;
++    g_held_other = g_held_gpu = 0;
+     g_matched_sum = g_redraw_ms_sum = g_redraw_ms_max = 0.0;
+     g_alpha_sum = g_off_ms_sum = g_off_ms_max = 0.0;
+     g_redraws = g_matched_frames = 0;
+--- a/src/replay/d3d8_replay.c
++++ b/src/replay/d3d8_replay.c
+@@ -1972,6 +1972,7 @@
+         r.device_depth)
+         r.device_depth->lpVtbl->Release(r.device_depth);   /* the device keeps it */
+ 
++    rhi_gpu_time_take(NULL, NULL);
+     for (loop = 0; loop < loops; loop++) {
+         replay_pass(&r, cap, loop);
+         if (dump_every || loop == loops - 1) {
+@@ -1980,6 +1981,17 @@
+         }
+         snprintf(out, sizeof out, "%s%03d_present.bmp", prefix, loop);
+         finish_pass(&r, loop, present && (dump_every || loop == loops - 1) ? out : NULL);
++    }
++    /* RECOMP_REPLAY_GPU_TIME=1: the backend's GPU time over the loops
++     * (rhi_gpu_time_take), against the wall time --loops already gives. */
++    if (getenv("RECOMP_REPLAY_GPU_TIME")) {
++        double ms = 0.0;
++        uint32_t buffers = 0;
++        if (rhi_gpu_time_take(&ms, &buffers) == 0)
++            fprintf(stderr, "[replay] GPU time: %.2f ms over %d loop(s), %.3f ms a loop, "
++                    "%u command buffer(s)\n", ms, loops, ms / loops, buffers);
++        else
++            fprintf(stderr, "[replay] GPU time: this backend cannot time the GPU\n");
+     }
+ 
+     if (each_tag) {

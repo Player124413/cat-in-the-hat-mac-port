@@ -1,0 +1,62 @@
+--- a/src/d3d/d3d8_device.c
++++ b/src/d3d/d3d8_device.c
+@@ -3151,8 +3151,12 @@
+         }
+     }
+     if (!g_2d_screen_space) {
+-        /* In perspective, onto the screen: xbox_D3D8SetWideFramesAuto. */
+-        if (!g_cur_rt)
++        /* In perspective, onto the screen: xbox_D3D8SetWideFramesAuto.
++         * The screen includes a scene-sized target (d3d8_target_is_screen):
++         * The Cat in the Hat draws its levels into a 640x480 texture and
++         * composites it, and with the back buffer alone those frames read
++         * as having no 3D and were shown 4:3 between bars. */
++        if (d3d8_target_is_screen())
+             d3d8_display_note_3d_draw();
+         return;
+     }
+--- a/src/d3d/d3d8_vsh.c
++++ b/src/d3d/d3d8_vsh.c
+@@ -1246,6 +1246,42 @@
+     memset(g_emit_const_read, 0, sizeof g_emit_const_read);
+     g_emit_const_indexed = 0;
+     hlsl_len = d3d8_vsh_generate_hlsl(&program, hlsl_buf, HLSL_BUF);
++    /* Of the title's projection registers, the one the program writes oPos.x
++     * from, when it reads one straight into oPos. That is the register its
++     * picture is projected through, and it beats the rule in the constant
++     * emitter (the main register if read at all, else the first other one
++     * read), which only sees what is read. The Cat in the Hat keeps its
++     * world-view-projection in c[0] for most programs but in c[6] for water,
++     * c[12] for bubbles and c[-42] for skinned characters, and each of those
++     * reads c[0] (or another declared register) for something else as well:
++     * by what they read, all three projected through c[0]. */
++    {
++        /* Which of sources A, B and C (bits 0-2) each MAC opcode reads, as
++         * nv2a_vsh.c's table: a source it does not read holds whatever the
++         * unused fields decode to. */
++        static const unsigned char reads[14] = { 0, 1, 3, 5, 7, 3, 3, 3, 3, 3, 3, 3, 3, 1 };
++        int i, k;
++
++        for (i = 0; i < program.length; i++) {
++            const NV2AVshInstruction *in = &program.insns[i];
++
++            if (in->mac_op == NV2A_VSH_MAC_NOP || (unsigned)in->mac_op >= 14u ||
++                in->mac_dst.output_reg != NV2A_VSH_OUT_POS ||
++                !(in->mac_dst.output_mask & 0x8u))
++                continue;
++            for (k = 0; k < 3; k++) {
++                const NV2AVshSrcOperand *s = &in->mac_src[k];
++
++                if (((reads[in->mac_op] >> k) & 1) &&
++                    s->reg_type == NV2A_VSH_REG_CONST && !s->rel_addr &&
++                    d3d8_vsh_is_projection_reg(s->reg_index)) {
++                    g_emit_proj_reg = s->reg_index;
++                    break;
++                }
++            }
++            break;
++        }
++    }
+     if (hlsl_len <= 0 || hlsl_len >= HLSL_BUF - 1) {
+         fprintf(stderr, "D3D8 VSH: HLSL generation failed (%d bytes)\n", hlsl_len);
+         free(hlsl_buf);

@@ -1,0 +1,52 @@
+Title project: CITH_CHEAT_ALL_LEVELS=1 opens every level, for scripted runs.
+
+Scripted test runs had no way into the later levels (Trouble Bath, Wishy
+Washy) without hand play to get there. The game registers its cheats at
+boot in sub_00077950; this wraps it and, when the variable is set, turns on
+the AllLevels cheat's flag as if its code had been typed. Without the
+variable nothing changes. Not for play: it opens every level at once.
+
+Title project only (titles/catinthehat is not tracked by the clone, so apply
+with `patch -p1 -d recompose`). The wrapper needs a `--from disasm` re-lift
+before the build:
+  python3 scripts/recompile.py games/CatInTheHat/default.xbe \
+    --work-dir games/_pipeline/catinthehat/out --project titles/catinthehat \
+    --game-name "The Cat in the Hat" --from disasm
+
+Verified 2026-11-25: the log prints "[CITH] cheat: AllLevels on", the hub
+offers every level, and the scripted route in bath-seq reaches Trouble Bath
+(runs bath1, bathw2).
+
+--- a/titles/catinthehat/src/recomp_manual.c
++++ b/titles/catinthehat/src/recomp_manual.c
+@@ -679,4 +679,30 @@
+                                            cith_text[i].len);
+     }
+     fprintf(stderr, "[CITH] text: %u Xbox-specific message(s) reworded (CITH_XBOX_TEXT=1 keeps them)\n", n);
++}
++
++/* ---- The Cat in the Hat: "Open all levels" for scripted test runs --------
++ *
++ * The game's cheats are registered at boot by sub_00077950: each is a 0x1C
++ * object (+0 name, +4 on/off, +8 button sequence, +0xC its length, +0x10
++ * handler, +0x14 next). The AllLevels object is kept at [0x2C0BA8]. Typing
++ * its code (hold LT+RT+Y, then a D-pad sequence, at the main menu or the
++ * pause screen) ends in sub_00077C60, which sets +4 to the handler's answer;
++ * the AllLevels handler (sub_00077640) always answers 1.
++ *
++ * Scripted runs can't reach the later levels (Bath, Washer) in a sensible
++ * time, so CITH_CHEAT_ALL_LEVELS=1 sets that flag right after registration,
++ * as if the code had been typed. Without the variable nothing changes. Not
++ * for play: it opens every level from the start. */
++extern void sub_00077950_gen(void);
++
++void sub_00077950(void)
++{
++    sub_00077950_gen();
++    const char *on = getenv("CITH_CHEAT_ALL_LEVELS");
++    uint32_t obj = CITH_MEM32(0x2C0BA8);
++    if (on && *on && *on != '0' && obj) {
++        CITH_MEM32(obj + 4) = 1;
++        fprintf(stderr, "[CITH] cheat: AllLevels on (CITH_CHEAT_ALL_LEVELS)\n");
++    }
+ }

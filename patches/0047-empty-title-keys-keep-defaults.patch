@@ -1,0 +1,60 @@
+An empty title key list keeps the toolkit's keyboard keys
+
+recomp_title_bindings[] = { NULL } counted as "this title has keys of its
+own", which replaced the toolkit's whole keyboard column with nothing: the
+Cat had no keyboard keys in the game or the launcher, only what a bindings
+file added. recomp_title_has_binding_defaults() now answers no for an empty
+table, so such a title gets Z = A, X = B, A = X, S = Y, W/Q = Black/White,
+E/R = triggers, Return = Start, Backspace = Back, arrows = D-pad, with a
+bindings file still on top. A title with a non-empty table is unchanged.
+Also a comment in the Cat's title_defaults.c.
+
+Verified 2026-11-26 on macOS: the launcher's Keyboard screen (offscreen,
+with config/input_bindings.json) shows the keys, where it showed none. The
+game takes the same function; not checked by pressing keys in the game.
+Shared code (any title with an empty table): Windows regression before
+upstream.
+
+diff --git a/src/config/recomp_config.c b/src/config/recomp_config.c
+index cdcdd56..19af7cb 100644
+--- a/src/config/recomp_config.c
++++ b/src/config/recomp_config.c
+@@ -59,7 +59,9 @@ void recomp_title_defaults_install(const char *const *bindings, const char *cons
+ 
+ int recomp_title_has_binding_defaults(void)
+ {
+-    return g_title_bindings != NULL;
++    /* An empty table ({ NULL }) is a title with no keys of its own: it keeps
++     * the toolkit's keyboard column rather than losing every key. */
++    return g_title_bindings != NULL && g_title_bindings[0] != NULL;
+ }
+ 
+ const char *recomp_title_binding_default(const char *control)
+diff --git a/src/config/recomp_config.h b/src/config/recomp_config.h
+index f53d876..deb11bf 100644
+--- a/src/config/recomp_config.h
++++ b/src/config/recomp_config.h
+@@ -321,7 +321,8 @@ void recomp_settings_defaults(RecompSettings *s);
+  *             has the key.
+  *   bindings: "control", "source source ..." -- controller 1's keyboard
+  *             and mouse sources, replacing the toolkit's whole keyboard
+- *             column (a control not named has none). A bindings file
++ *             column (a control not named has none). An empty table
++ *             ({ NULL }) keeps the toolkit's column. A bindings file
+  *             still wins for any control it names.
+  *
+  * The game installs them before anything reads a setting or a pad; the
+diff --git a/titles/catinthehat/src/title_defaults.c b/titles/catinthehat/src/title_defaults.c
+index 769bace..116da2e 100644
+--- a/titles/catinthehat/src/title_defaults.c
++++ b/titles/catinthehat/src/title_defaults.c
+@@ -14,6 +14,9 @@
+ #include <stddef.h>
+ #include "recomp_config.h"
+ 
++/* No keys of its own: the toolkit's (Z = A, X = B, A = X, S = Y, W/Q =
++ * Black/White, E/R = triggers, Return = Start, Backspace = Back, arrows =
++ * D-pad), with a bindings file on top. */
+ const char *const recomp_title_bindings[] = { NULL };
+ 
+ const char *const recomp_title_settings[] = {

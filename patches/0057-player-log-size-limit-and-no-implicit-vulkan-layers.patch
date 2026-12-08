@@ -1,0 +1,132 @@
+diff --git a/src/d3d/rhi_vulkan.c b/src/d3d/rhi_vulkan.c
+index 29b1baa..f41dbc6 100644
+--- a/src/d3d/rhi_vulkan.c
++++ b/src/d3d/rhi_vulkan.c
+@@ -1861,6 +1861,13 @@ static int load_vulkan(void)
+             if (access(icd, R_OK) == 0)
+                 setenv("VK_DRIVER_FILES", icd, 1);
+         }
++        /* Implicit layers -- ones a manifest installed somewhere on the Mac
++         * says to load into every Vulkan program (an SDK's, a capture or
++         * overlay tool's) -- are left out for the same reason: the player
++         * did not ask for them and they are not what this was tested with.
++         * Explicit layers (validation) still load when asked for. */
++        if (m && !getenv("VK_LOADER_LAYERS_DISABLE") && !getenv("VK_LOADER_LAYERS_ENABLE"))
++            setenv("VK_LOADER_LAYERS_DISABLE", "~implicit~", 1);
+ #endif
+     }
+     if (m) {
+diff --git a/src/platform/host_main_posix.c b/src/platform/host_main_posix.c
+index bbe2d79..21e2490 100644
+--- a/src/platform/host_main_posix.c
++++ b/src/platform/host_main_posix.c
+@@ -11,7 +11,9 @@
+ #include "recomp_fault.h"
+ 
+ #include <dlfcn.h>
++#include <fcntl.h>
+ #include <limits.h>
++#include <stdint.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -103,6 +105,91 @@ static int fd_is_read(int fd)
+     return !S_ISCHR(st.st_mode);
+ }
+ 
++/* A log nobody redirected is the player's file, on the player's disk. Some
++ * diagnostics print per file read, and a game that retries a file its folder
++ * lacks (a damaged or incomplete copy) can write gigabytes an hour. So past
++ * LOG_CAP bytes the file becomes <log>.1 (replacing the last one) and a new
++ * one starts: at most twice the cap on disk, and the end of the log -- the
++ * exit line the launcher looks for, the lines a report copies -- always
++ * current. stdio's stdout and stderr write through it; fd 1 and 2 follow the
++ * file too, for anything written to them directly (a fault handler).
++ * RECOMP_LOG_CAP_MB=<n> for another size, 0 for none. macOS only: Linux keeps
++ * the plain file. */
++#ifdef __APPLE__
++static char            g_cap_path[PATH_MAX];
++static long long       g_cap_bytes, g_cap_written;
++static pthread_mutex_t g_cap_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void log_cap_rotate(void)
++{
++    char old[PATH_MAX + 4];
++    int fd;
++
++    snprintf(old, sizeof old, "%s.1", g_cap_path);
++    if (rename(g_cap_path, old) != 0)
++        return;
++    fd = open(g_cap_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
++    if (fd < 0)
++        return;
++    dup2(fd, 2);
++    dup2(fd, 1);
++    close(fd);
++    g_cap_written = 0;
++    {
++        static const char note[] = "  [LOG] the log passed its size limit; "
++                                   "what came before is in the .1 file beside it\n";
++        if (write(2, note, sizeof note - 1) > 0)
++            g_cap_written = sizeof note - 1;
++    }
++}
++
++static int log_cap_write(void *fd_cookie, const char *buf, int n)
++{
++    int fd = (int)(intptr_t)fd_cookie, done = 0;
++
++    pthread_mutex_lock(&g_cap_lock);
++    if (g_cap_written + n > g_cap_bytes)
++        log_cap_rotate();
++    while (done < n) {
++        ssize_t w = write(fd, buf + done, (size_t)(n - done));
++        if (w <= 0)
++            break;
++        done += (int)w;
++    }
++    g_cap_written += done;
++    pthread_mutex_unlock(&g_cap_lock);
++    return n;       /* a full disk is not the game's problem to stop on */
++}
++
++static void log_cap_start(const char *path)
++{
++    const char *env = getenv("RECOMP_LOG_CAP_MB");
++    long mb = env && *env ? strtol(env, NULL, 10) : 32;
++    FILE *e, *o;
++
++    if (mb <= 0 || strlen(path) >= sizeof g_cap_path)
++        return;
++    fflush(stdout);
++    fflush(stderr);
++    snprintf(g_cap_path, sizeof g_cap_path, "%s", path);
++    g_cap_bytes = (long long)mb << 20;
++    g_cap_written = lseek(2, 0, SEEK_END) > 0 ? lseek(2, 0, SEEK_CUR) : 0;
++    e = funopen((void *)(intptr_t)2, NULL, log_cap_write, NULL, NULL);
++    o = funopen((void *)(intptr_t)1, NULL, log_cap_write, NULL, NULL);
++    if (!e || !o)
++        return;
++    setvbuf(e, NULL, _IONBF, 0);    /* stderr stays unbuffered */
++    setvbuf(o, NULL, _IOLBF, 0);
++    stderr = e;
++    stdout = o;
++}
++#else
++static void log_cap_start(const char *path)
++{
++    (void)path;
++}
++#endif
++
+ void host_setup_output(char *log_path, size_t bytes)
+ {
+     char exe[PATH_MAX];
+@@ -133,6 +220,7 @@ void host_setup_output(char *log_path, size_t bytes)
+         return;
+     }
+     freopen(log_path, "a", stdout);
++    log_cap_start(log_path);
+ }
+ 
+ void host_error_box(const char *title, const char *message)

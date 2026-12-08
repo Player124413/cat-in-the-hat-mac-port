@@ -1,0 +1,146 @@
+--- a/src/hle/hle_dsound_3d.c
++++ b/src/hle/hle_dsound_3d.c
+@@ -475,6 +475,10 @@
+     Voice *v;
+     float (*levels)[RECOMP_SPEAKERS] = mix->levels;
+     int reverb_heard = 0;
++    float fx_gain = 0.0f;           /* the loudest live effect send */
++    float fx_chan[2] = { 0.0f, 0.0f };  /* the same, per source channel */
++    int fx_any = 0;
++    uint32_t mixin_out = 0u;        /* the mix-in its settings name, if any */
+     uint8_t bins[MAX_BINS];
+     int32_t vols[MAX_BINS];
+     uint32_t count, k;
+@@ -503,6 +507,20 @@
+     }
+     memset(mix, 0, sizeof *mix);
+     *route = v->output;
++    if (!*route && settings && guest_readable(settings + 0xB0u, 4u)) {
++        /* The voice's output buffer as DirectSound keeps it: the mix-in's
++         * CDirectSoundBuffer (its interface less 0x1C) at settings + 0xB0
++         * (CDirectSoundVoice::SetOutputBuffer 0x001A0CDF, reached from
++         * CDirectSoundStream's at 0x001A1050). XACT sets it on its streams by
++         * a path the HLE does not see. Only a voice its own mix bins leave
++         * unheard takes it (below): XACT reuses its stream voices for music
++         * and effects, and one its bins already put on the speakers keeps
++         * exactly the path it had. */
++        uint32_t out = HLE_MEM32(settings + 0xB0u);
++        Voice *m = out ? find(out + 0x1Cu) : NULL;
++        if (m && m->mixin && out + 0x1Cu != key)
++            mixin_out = out + 0x1Cu;
++    }
+     /* With voice data the title has done the 3D itself; doing it again here
+      * from a position it never gave would count the distance twice. */
+     three_d = !use_vd && v->is3d && v->now.mode != DS3DMODE_DISABLE;
+@@ -582,8 +600,18 @@
+             }
+             continue;
+         }
+-        if (speaker < 0)
++        if (speaker < 0) {
++            /* An effect send (FXSEND, 11+): its effect is not run, so note
++             * how loud the send is, for the dry fallback below. */
++            if (three_d) atten += dist + cone;
++            if (voice_volume + atten > -ATTEN_SILENT) {
++                float g = powf(10.0f, (float)atten / 2000.0f);
++                if (g > fx_gain) fx_gain = g;
++                if (g > fx_chan[c]) fx_chan[c] = g;
++            }
++            fx_any = 1;
+             continue;
++        }
+         if (v->i3dl2_set)               /* SetI3DL2Source's direct-path level */
+             atten += v->i3dl2_direct > 0 ? 0 : v->i3dl2_direct;
+         if (three_d) {
+@@ -601,11 +629,26 @@
+         levels[c][speaker] += gain;
+         audible = 1;
+     }
+-    if (!audible && !reverb_heard) {
+-        /* Heard only through effects this runtime does not run: play it dry on
+-         * the front speakers rather than not at all. */
++    if (!*route && mixin_out && audible <= 0)
++        *route = mixin_out;
++    if (*route && fx_any) {
++        /* Into a mix-in: DirectSound feeds a mix-in through an effect-send
++         * bin (31 for XACT's streams here), so that bin's level -- with the
++         * title's own distance in its 3D voice data -- is how loud the voice
++         * goes in. The submix's levels place it after that. */
++        mix->send[0] = fx_chan[0];
++        mix->send[1] = channels == 2u ? fx_chan[1] : fx_chan[0];
++        mix->send_set = 1;
++    }
++    if (!*route && audible <= 0 && (fx_gain > 0.0f || (!audible && !reverb_heard))) {
++        /* Heard only through effects this runtime does not run: play it dry on
++         * the front speakers rather than not at all. A live effect send counts
++         * even beside a speaker bin that is silent at its level, or a reverb
++         * send. A voice playing into a mix-in is heard through the mix-in's
++         * levels instead (the backends' submixes), so it is left alone. */
+         static int said;
+-        float gain = three_d ? powf(10.0f, (float)(dist + cone) / 2000.0f)
++        float gain = fx_gain > 0.0f ? fx_gain
++                   : three_d ? powf(10.0f, (float)(dist + cone) / 2000.0f)
+                    : use_vd ? powf(10.0f, (float)gvd.base / 2000.0f) : 1.0f;
+         if (!said++)
+             fprintf(stderr, "[DS3D] voice %08X is routed only to effect sends, "
+@@ -624,12 +667,14 @@
+                 (double)(g_listener.rolloff_factor * v->now.rolloff_factor),
+                 v->now.curve ? v->now.curve_points : 0u, cone,
+                 (double)ear_left, (double)ear_right, (double)ratio, voice_volume,
+-                v->output, v->mixin ? " (a mix-in)" : "", count);
++                *route, v->mixin ? " (a mix-in)" : "", count);
+         if (use_vd)
+             fprintf(stderr, " [voice data: base %d front %d rear %d centre %d room %d]",
+                     gvd.base, gvd.front, gvd.rear, gvd.centre, gvd.room);
+         for (k = 0; k < count; k++)
+             fprintf(stderr, " %u@%d", bins[k], vols[k]);
++        if (mix->send_set)
++            fprintf(stderr, " send %.2f/%.2f", (double)mix->send[0], (double)mix->send[1]);
+         fprintf(stderr, " -> L %.2f R %.2f C %.2f BL %.2f BR %.2f\n",
+                 (double)(levels[0][0] + (channels == 2u ? levels[1][0] : 0.0f)),
+                 (double)(levels[0][1] + (channels == 2u ? levels[1][1] : 0.0f)),
+--- a/src/hle/audio_output.h
++++ b/src/hle/audio_output.h
+@@ -102,12 +102,19 @@
+    ratio plays the slot that much faster or slower than the rate it is
+    submitted at (1 = as submitted), without restarting its voice: the
+    submitted bytes keep their meaning, and recomp_audio_output_position still
+-   counts them. Clamped to 1/8..8. */
++   counts them. Clamped to 1/8..8.
++
++   send[c], when send_set, is the gain from source channel c into the mix-in
++   submix the slot is routed to (recomp_audio_output_route), before the
++   submix's own levels; unset, the voice goes in at unity. Ignored when the
++   slot is not routed. */
+ typedef struct RecompAudioMix {
+     float levels[2][RECOMP_SPEAKERS];
+     float reverb[2];
+     float ratio;
+     RecompAudioFilter filter;
++    float send[2];
++    int send_set;
+ } RecompAudioMix;
+ 
+ /* From the next submission on, and for every voice the slot gets until it is
+--- a/src/hle/audio_output_sdl.c
++++ b/src/hle/audio_output_sdl.c
+@@ -187,6 +187,7 @@
+                 if (!(channels == 1u || sub->channels == 1u || o == c))
+                     continue;
+                 into = (sub->channels == 1u && channels == 2u) ? 0.5f : 1.0f;
++                if (m->set && m->mix.send_set) into *= m->mix.send[c];
+                 for (s = 0; s < RECOMP_SPEAKERS; s++)
+                     out->levels[c][s] += into * sub->mix.levels[o][s] * sub->gain;
+             }
+--- a/src/hle/audio_output_xaudio2.cpp
++++ b/src/hle/audio_output_xaudio2.cpp
+@@ -360,7 +360,8 @@
+             for (uint32_t o = 0; o < sub->channels && o < 2; ++o)
+                 if (voice.channels == 1 || sub->channels == 1 || o == c)
+                     matrix[o * voice.channels + c] =
+-                        (sub->channels == 1 && voice.channels == 2) ? 0.5f : 1.0f;
++                        ((sub->channels == 1 && voice.channels == 2) ? 0.5f : 1.0f) *
++                        (mix.send_set ? mix.send[c] : 1.0f);
+         voice.source->SetOutputMatrix(sub->voice, voice.channels, sub->channels, matrix);
+     } else {
+         applyLevels(voice.source, voice.channels, mix);

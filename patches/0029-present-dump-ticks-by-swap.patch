@@ -1,0 +1,49 @@
+Present dumps by frame number without lockstep
+
+RECOMP_PRESENT_DUMP_TICKS=<a-b,...> dumps the presents at those frame
+numbers, but the frame number was the lockstep tick, which stays 0 unless
+lockstep runs, so the switch dumped nothing in an ordinary run. It is now
+the lockstep tick when lockstep is active and the title's swap count
+otherwise (what the [HLE-D3D8] shadow lines and RECOMP_INPUT_SEQ's f steps
+count). Lockstep runs dump the same frames as before.
+
+Test-only switch; no effect unless RECOMP_PRESENT_DUMP_TICKS is set.
+Shared HLE code: needs the Windows TS2/BLiNX regression before upstream.
+
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -177,6 +177,16 @@
+ #else
+ #include "host.h"
+ #endif
++
++/* The frame number RECOMP_PRESENT_DUMP_TICKS is keyed to: the lockstep tick
++ * when lockstep runs (so two recordings dump the same frames), else the
++ * title's own swap count, which is what the [HLE-D3D8] shadow lines and
++ * RECOMP_INPUT_SEQ's f steps count. */
++static uint32_t dump_tick(void)
++{
++    return recomp_lockstep_active() ? recomp_lockstep_tick()
++                                    : (uint32_t)g_shadow_swaps;
++}
+ 
+ static int                g_shadow_mode = -1;
+ static int                g_shadow_tried;
+@@ -854,7 +864,7 @@
+      * with the menu over it whenever the menu asks (the flip gate). */
+     xbox_Nv2aFlipGateSetHeldRedraw(held_redraw);
+     recomp_menu_install();
+-    xbox_D3D8SetTickSource(recomp_lockstep_tick);
++    xbox_D3D8SetTickSource(dump_tick);
+     return req.hwnd;
+ }
+ 
+@@ -1068,7 +1078,7 @@
+     /* A setting changed while the title is held: the held frame again. */
+     xbox_Nv2aFlipGateSetHeldRedraw(held_redraw);
+     recomp_menu_install();          /* Esc: the in-game menu, drawn over each present */
+-    xbox_D3D8SetTickSource(recomp_lockstep_tick);
++    xbox_D3D8SetTickSource(dump_tick);
+     target = host_window_present_target(g_shadow_host);
+     if (!target) {
+         fprintf(stderr, "[HLE-D3D8] shadow: the window has nothing this renderer can "

@@ -1,0 +1,30 @@
+make_release: the Metal backend is off in a macOS release
+
+A release's engine is built with zig, which has no Apple SDK. The Metal
+backend (rhi_metal.m, Objective-C against Foundation and Metal) is on by
+default wherever the Vulkan SDK carries SPIRV-Cross, so the engine build
+stopped at 'Foundation/Foundation.h' file not found. A release now configures
+the engine with -DXBOXRECOMP_METAL=OFF and draws through Vulkan on MoltenVK,
+the renderer this port has been tested on.
+
+Verified 2026-11-26: make_release.py completes for The Cat in the Hat (651 MB
+app); its builder makes the game from the disc's files in 27 s with a bare
+environment (M5 Pro), and that game runs and draws Boiler in a 30 s muted run.
+
+diff --git a/tools/release/make_release.py b/tools/release/make_release.py
+index 6d097d1..5296815 100644
+--- a/tools/release/make_release.py
++++ b/tools/release/make_release.py
+@@ -370,7 +370,11 @@ def main():
+     eng = work / "engine"
+     if MACOS:
+         sdl = build_sdl_macos(work, tc, env)
+-        sdl_args = ["-DXBOXRECOMP_EXTERNAL_SDL=ON", f"-DSDL3_DIR={sdl}"]
++        # The Metal backend is Objective-C against Apple's frameworks, which zig
++        # (no SDK) cannot compile; it is on by default wherever the Vulkan SDK
++        # has SPIRV-Cross. A release draws through Vulkan on MoltenVK.
++        sdl_args = ["-DXBOXRECOMP_EXTERNAL_SDL=ON", f"-DSDL3_DIR={sdl}",
++                    "-DXBOXRECOMP_METAL=OFF"]
+     else:
+         sdl_args = SDL_SIMD_PRESEED
+     run([cmake, "-S", ROOT, "-B", eng, *toolchain_args(tc), *HOST_FLAGS, *sdl_args], env=env)

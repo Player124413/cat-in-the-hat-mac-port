@@ -1,0 +1,47 @@
+diff --git a/src/d3d/d3d8_resources.c b/src/d3d/d3d8_resources.c
+index 4d1d029..0347e43 100644
+--- a/src/d3d/d3d8_resources.c
++++ b/src/d3d/d3d8_resources.c
+@@ -493,6 +493,10 @@ BOOL d3d8_format_has_conversion(D3DFORMAT fmt)
+     case D3DFMT_LIN_A2R10G10B10:
+     case D3DFMT_X2R10G10B10:
+     case D3DFMT_LIN_X2R10G10B10:
++    case D3DFMT_R8G8B8A8:
++    case D3DFMT_LIN_R8G8B8A8:
++    case D3DFMT_B8G8R8A8:
++    case D3DFMT_LIN_B8G8R8A8:
+         return TRUE;
+     default:
+         return FALSE;
+@@ -567,6 +571,31 @@ void d3d8_convert_linear_pixels(D3DFORMAT fmt, UINT width, UINT height,
+         break;
+     }
+ 
++    case D3DFMT_R8G8B8A8:
++    case D3DFMT_LIN_R8G8B8A8:
++    case D3DFMT_B8G8R8A8:
++    case D3DFMT_LIN_B8G8R8A8: {
++        /* Xbox names a 32-bit texel from its high byte down, as it does
++         * A8R8G8B8: R8G8B8A8 has alpha in the LOW byte, so memory holds
++         * A, B, G, R, and B8G8R8A8 holds A, R, G, B (xemu: GL_RGBA / GL_BGRA
++         * with UNSIGNED_INT_8_8_8_8, not _REV). Reversing each texel's bytes
++         * gives R, G, B, A and B, G, R, A, which is what the R8G8B8A8 and
++         * B8G8R8A8 UNORM formats they map to expect. Without it alpha was read
++         * from red: The Cat in the Hat's particle puffs (white, alpha in byte 0)
++         * drew as opaque squares. */
++        for (y = 0; y < height; y++) {
++            const BYTE *s = src + (size_t)y * width * 4;
++            BYTE *d = dst + (size_t)y * width * 4;
++            for (x = 0; x < width; x++) {
++                d[x * 4 + 0] = s[x * 4 + 3];
++                d[x * 4 + 1] = s[x * 4 + 2];
++                d[x * 4 + 2] = s[x * 4 + 1];
++                d[x * 4 + 3] = s[x * 4 + 0];
++            }
++        }
++        break;
++    }
++
+     case D3DFMT_R4G4B4A4:
+     case D3DFMT_LIN_R4G4B4A4: {
+         /* R4G4B4A4 → A4R4G4B4 (B4G4R4A4 UNORM) bit reorder. */

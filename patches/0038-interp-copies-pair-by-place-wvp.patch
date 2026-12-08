@@ -1,0 +1,203 @@
+Frame interpolation: copies of one mesh pair by place in wvp mode too
+
+With frame_interp = 2 the tan crate stacks in Boiler Bonanza (and other
+identical copies: platforms, creatures) flickered while the camera moved:
+for one in-between frame each crate was drawn halfway to its neighbour.
+
+Tier 1 chooses between copies by the translation of the draw's first affine
+matrix. This game has none ("0 affine matrices", interp_wvp: each draw's own
+combined matrix), so draw_translation returned NULL and copies paired in draw
+order. When a copy came into view or left it, every copy after it paired with
+its neighbour.
+
+- draw_translation: in wvp mode, where the draw's own matrix puts the object's
+  origin in clip space (x, y, w).
+- Tier 1 is now nearest both ways: a draw of the frame before goes to the
+  nearest draw that asks for it; a draw that loses to a strictly nearer one
+  gets no partner in any tier and is drawn as this frame has it, not halfway
+  to a neighbour. Equal distances still pair in draw order.
+
+Applies on top of 0037. Shared code: needs a Windows regression before going
+upstream.
+
+Verified 2026-11-26 on macOS: Boiler2, Cat walking right past the crate stack
+at frame_interp = 2 (runs q-mv2 before, q-mv3 after; 190 in-betweens each).
+Before, in-between 1119 shows the stack one half crate down; after, every
+in-between sits between its neighbours.
+
+--- a/src/hle/hle_d3d8_interp.c	2026-11-26 15:49:30
++++ b/src/hle/hle_d3d8_interp.c	2026-11-26 15:49:30
+@@ -455,19 +455,103 @@
+     return mix(h, (uint64_t)(uintptr_t)k->target);
+ }
+ 
+-/* The translation of a draw's first affine matrix, to choose between
+- * copies of one mesh. */
++/* Where a draw is, to choose between copies of one mesh: the translation of
++ * its first affine matrix or, in wvp mode, where its own matrix puts the
++ * object's origin in clip space (x, y and w). */
+ static const float *draw_translation(const InterpList *l, int i, float out[3])
+ {
+-    const float *r;
++    const float *r = l->regs + (size_t)i * (size_t)g_nregs * 4;
+ 
+-    if (!g_aff_count)
+-        return NULL;
+-    r = l->regs + (size_t)i * (size_t)g_nregs * 4 + (g_proj >= 0 ? 16 : 0);
+-    out[0] = r[3];
+-    out[1] = r[7];
+-    out[2] = r[11];
+-    return out;
++    if (g_aff_count) {
++        r += g_proj >= 0 ? 16 : 0;
++        out[0] = r[3];
++        out[1] = r[7];
++        out[2] = r[11];
++        return out;
++    }
++    if (g_wvp && g_proj >= 0 && l->draws[i].wvp_reg >= 0) {
++        out[0] = r[3];
++        out[1] = r[7];
++        out[2] = r[15];
++        return out;
++    }
++    return NULL;
++}
++
++/* Tier 1 where the draws have a place: each draw of this frame asks for the
++ * nearest unused draw of the frame before with its key, and a draw of the
++ * frame before goes to the nearest that asked. A draw that loses to a nearer
++ * one has no partner (MATCH_NONE): it is a copy that came into view, or the
++ * copies moved further than they stand apart, and it is drawn as this frame
++ * has it rather than halfway to a neighbour. Equal distances (a mesh drawn
++ * twice in one place) go in draw order, a round each. */
++#define MATCH_NONE (-2)
++
++static void match_nearest(InterpList *cur, const InterpList *prev, key_fn key,
++                          uint8_t *used, const uint64_t *keys, const int *head,
++                          const int *next, int size)
++{
++    static int    *pick, *win, pick_cap, win_cap;
++    static double *pd;
++    int i, c, progressed;
++
++    if (cur->ndraws > pick_cap) {
++        pick_cap = cur->ndraws * 2;
++        pick = (int *)realloc(pick, (size_t)pick_cap * sizeof *pick);
++        pd = (double *)realloc(pd, (size_t)pick_cap * sizeof *pd);
++    }
++    if (prev->ndraws > win_cap) {
++        win_cap = prev->ndraws * 2;
++        win = (int *)realloc(win, (size_t)win_cap * sizeof *win);
++    }
++    if (!pick || !pd || !win)
++        return;
++    do {
++        progressed = 0;
++        for (c = 0; c < prev->ndraws; c++)
++            win[c] = -1;
++        for (i = 0; i < cur->ndraws; i++) {
++            InterpDraw *d = &cur->draws[i];
++            float ti[3], tc[3];
++            const float *t;
++            uint64_t k;
++
++            pick[i] = -1;
++            if (d->match != -1)
++                continue;
++            k = key(&d->key);
++            t = draw_translation(cur, i, ti);
++            for (c = head[(int)(k & (uint64_t)(size - 1))]; c >= 0; c = next[c]) {
++                double dist = 0.0;
++                if (used[c] || keys[c] != k)
++                    continue;
++                if (t && draw_translation(prev, c, tc))
++                    dist = (tc[0] - t[0]) * (tc[0] - t[0]) + (tc[1] - t[1]) * (tc[1] - t[1]) +
++                           (tc[2] - t[2]) * (tc[2] - t[2]);
++                if (pick[i] < 0 || dist < pd[i]) {
++                    pick[i] = c;
++                    pd[i] = dist;
++                }
++            }
++            if (pick[i] >= 0 && (win[pick[i]] < 0 || pd[i] < pd[win[pick[i]]]))
++                win[pick[i]] = i;
++        }
++        for (i = 0; i < cur->ndraws; i++) {
++            InterpDraw *d = &cur->draws[i];
++            int w;
++            if (d->match != -1 || pick[i] < 0)
++                continue;
++            w = win[pick[i]];
++            if (w == i) {
++                used[pick[i]] = 1;
++                d->match = pick[i];
++                d->tier = 1;
++                progressed = 1;
++            } else if (pd[i] > pd[w] + 1e-6 * (1.0 + pd[w])) {
++                d->match = MATCH_NONE;
++            }
++        }
++    } while (progressed);
+ }
+ 
+ static void match_tier(InterpList *cur, const InterpList *prev, key_fn key, int tier,
+@@ -487,40 +571,25 @@
+         next[j] = head[slot];
+         head[slot] = j;
+     }
++    if (tier == 1) {
++        match_nearest(cur, prev, key, used, keys, head, next, size);
++        return;
++    }
+     for (i = 0; i < cur->ndraws; i++) {
+         InterpDraw *d = &cur->draws[i];
+         uint64_t k;
+-        int best = -1, c;
+-        float ti[3], tc[3];
+-        double best_dist = 0.0;
+-        const float *t;
++        int c;
+ 
+-        if (d->match >= 0)
++        if (d->match != -1)
+             continue;
+         k = key(&d->key);
+-        t = tier == 1 ? draw_translation(cur, i, ti) : NULL;
+         for (c = head[(int)(k & (uint64_t)(size - 1))]; c >= 0; c = next[c]) {
+-            double dist;
+             if (used[c] || keys[c] != k)
+                 continue;
+-            if (!t) {
+-                best = c;
+-                break;
+-            }
+-            /* Of several copies, the nearest: two identical crates must not
+-             * trade places halfway. */
+-            draw_translation(prev, c, tc);
+-            dist = (tc[0] - t[0]) * (tc[0] - t[0]) + (tc[1] - t[1]) * (tc[1] - t[1]) +
+-                   (tc[2] - t[2]) * (tc[2] - t[2]);
+-            if (best < 0 || dist < best_dist) {
+-                best = c;
+-                best_dist = dist;
+-            }
+-        }
+-        if (best >= 0) {
+-            used[best] = 1;
+-            d->match = best;
++            used[c] = 1;
++            d->match = c;
+             d->tier = tier;
++            break;
+         }
+     }
+ }
+@@ -555,6 +624,9 @@
+     match_tier(cur, prev, key_same, 1, used, keys, head, next, size);
+     match_tier(cur, prev, key_shape, 2, used, keys, head, next, size);
+     match_tier(cur, prev, key_batch, 3, used, keys, head, next, size);
++    for (i = 0; i < cur->ndraws; i++)
++        if (cur->draws[i].match == MATCH_NONE)
++            cur->draws[i].match = -1;
+ }
+ 
+ /* ------------------------------------------------------------- blending */

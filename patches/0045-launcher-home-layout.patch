@@ -1,0 +1,3736 @@
+Launcher: a HOME layout (front screen, first run, build, HD, settings)
+
+recomp_add_launcher(... HOME [GAME_NAME <name>] [REPORT_URL <url>]) builds
+the launcher with the layout in src/launcher/launcher_home.inc instead of the
+tabs: a front screen with the title's logo over its backdrop and one Play
+button, four cards (Look, HD textures, Controller, Settings) and the screens
+a self-building release passes through (welcome, checking the disc, a wrong
+or untested disc, building, stop, failed, get HD, downloading, HD problem,
+HD ready). Settings come in sections: Look (three presets, Original,
+Recommended, Maximum, and fine-tuning rows), Picture, Effects and Game (the
+title's own rows), Controls and Keyboard (a picture card and the bindings,
+captured by pressing), About. Everything is reached by pad, keyboard or
+mouse, with a help bar of the buttons that work on each screen. The art is
+art/logo.png and art/backdrop.png beside the launcher.
+
+- launcher.c: the HOME layout takes over drawing and input when
+  LAUNCHER_HOME is defined; the builder's "stage" is kept for the build
+  screen's steps; the pad's Start is passed on.
+- launcher_theme*.c/.h: rounded rectangles (filled, gradient, outline,
+  shadow or glow), a multi-stop horizontal gradient, and text at a pixel
+  size with weight and letter spacing. Core Text draws them on macOS;
+  FreeType and GDI draw the text with their own calls at the nearest size.
+- launcher_sdl.c, launcher.h: launcher_drag() while a file is dragged over
+  the window; lhost_open_folder() opens an https:// address as it is.
+- CMakeLists.txt: HOME, GAME_NAME and REPORT_URL.
+- RECOMP_LAUNCHER_SCREEN=<id> (2a..3l, the design's screen ids) draws one
+  screen as a still picture, with no input and no saves, for offscreen
+  pictures (tools/launcher-shots.sh in the port).
+
+Verified 2026-11-26 on macOS, offscreen only: all 27 screens pictured and
+compared with the design (Launcher Hi-Fi All Screens), and the HD download's
+cancel path (stops curl, keeps the partial file to resume). NOT verified:
+input in a real window, the build and download screens with a real build,
+Windows, Linux. Without HOME nothing changes. Shared launcher code.
+
+diff --git a/src/launcher/CMakeLists.txt b/src/launcher/CMakeLists.txt
+index 0fb8273..cc3e8cb 100644
+--- a/src/launcher/CMakeLists.txt
++++ b/src/launcher/CMakeLists.txt
+@@ -26,7 +26,7 @@
+ # title's CMakeLists need not ask which host it is on.
+ 
+ function(recomp_add_launcher TARGET GAME_EXE)
+-    cmake_parse_arguments(_launcher "NO_WIDESCREEN;COOP;SHOWCASE;ROWS" "DEFAULTS;BRAND;ICON;THEME;LOGO" "" ${ARGN})
++    cmake_parse_arguments(_launcher "NO_WIDESCREEN;COOP;SHOWCASE;HOME;ROWS" "DEFAULTS;BRAND;ICON;THEME;LOGO;REPORT_URL;GAME_NAME" "" ${ARGN})
+     set(_dir ${CMAKE_CURRENT_FUNCTION_LIST_DIR})
+ 
+     if(WIN32)
+@@ -161,8 +161,25 @@ function(recomp_add_launcher TARGET GAME_EXE)
+     if(_launcher_SHOWCASE)
+         target_compile_definitions(${TARGET} PRIVATE LAUNCHER_SHOWCASE=1)
+     endif()
++    # HOME: a front screen with one Play button (launcher_home.inc): the
++    # game's art and logo, four tiles that open the settings in sections,
++    # presets, and a first run that asks for the disc and builds the game
++    # step by step. Takes the place of SHOWCASE when both are given.
++    if(_launcher_HOME)
++        target_compile_definitions(${TARGET} PRIVATE LAUNCHER_HOME=1)
++    endif()
+     # BRAND <name>: what the window is called -- the project's name rather
+     # than the toolkit's. Without it, "Recompose - <the game's name>".
++    # REPORT_URL <https://...>: where the home layout's "We haven't tested this
++    # version" screen sends a player to report their disc.
++    # GAME_NAME <name>: the game as players call it ("The Cat in the Hat"),
++    # for the home layout's first-run screens.
++    if(_launcher_GAME_NAME)
++        target_compile_definitions(${TARGET} PRIVATE HOME_GAME_NAME="${_launcher_GAME_NAME}")
++    endif()
++    if(_launcher_REPORT_URL)
++        target_compile_definitions(${TARGET} PRIVATE HOME_REPORT_URL="${_launcher_REPORT_URL}")
++    endif()
+     if(_launcher_BRAND)
+         target_compile_definitions(${TARGET} PRIVATE LAUNCHER_BRAND="${_launcher_BRAND}")
+     endif()
+diff --git a/src/launcher/launcher.c b/src/launcher/launcher.c
+index e6457cc..29c39ce 100644
+--- a/src/launcher/launcher.c
++++ b/src/launcher/launcher.c
+@@ -87,6 +87,11 @@ static int g_content_bottom = LAUNCHER_WINDOW_H - 96;
+ #ifdef LAUNCHER_SHOWCASE
+ static int sc_nav(int dx, int dy, int accept, int cancel, int tabdelta);   /* launcher_showcase.inc */
+ #endif
++#ifdef LAUNCHER_HOME
++static void home_dropped(const char *path);   /* launcher_home.inc */
++#else
++void launcher_drag(int over) { (void)over; }
++#endif
+ 
+ /* ------------------------------------------------------------- settings */
+ 
+@@ -1615,6 +1620,8 @@ static int pad_axis(int16_t v)
+ 
+ /* Fills dx/dy/accept/cancel/tab with edges: each is non-zero for one
+  * frame per press, or repeatedly while a direction is held. */
++static int g_pad_start;                 /* Start pressed this poll (the home layout) */
++
+ static int pad_poll(int *dx, int *dy, int *accept, int *cancel, int *tab)
+ {
+     RecompPadState st;
+@@ -1623,6 +1630,7 @@ static int pad_poll(int *dx, int *dy, int *accept, int *cancel, int *tab)
+     int x, y, i, connected = 0;
+ 
+     *dx = *dy = *accept = *cancel = *tab = 0;
++    g_pad_start = 0;
+ 
+     memset(&st, 0, sizeof st);
+     for (i = 0; i < RECOMP_PAD_SLOTS; i++)
+@@ -1661,7 +1669,10 @@ static int pad_poll(int *dx, int *dy, int *accept, int *cancel, int *tab)
+         !(g_pad.last & RECOMP_PAD_RIGHT_SHOULDER)) *tab = 1;
+     if ((b & RECOMP_PAD_LEFT_SHOULDER) &&
+         !(g_pad.last & RECOMP_PAD_LEFT_SHOULDER)) *tab = -1;
+-    if ((b & RECOMP_PAD_START) && !(g_pad.last & RECOMP_PAD_START)) *accept = 1;
++    if ((b & RECOMP_PAD_START) && !(g_pad.last & RECOMP_PAD_START)) {
++        *accept = 1;
++        g_pad_start = 1;
++    }
+ 
+     g_pad.last = b;
+     return 1;
+@@ -2240,6 +2251,8 @@ static void release_start_build(void)
+     g_rel = REL_BUILDING;
+ }
+ 
++static char g_build_stage[24];          /* the builder's stage: game, check, lift, ... */
++
+ /* One line of the builder's progress (tools/builder: one JSON object a line). */
+ static void release_line(const char *line)
+ {
+@@ -2249,6 +2262,7 @@ static void release_line(const char *line)
+         return;
+     if (strcmp(ev, "progress") == 0) {
+         g_build_progress = json_num(line, "overall");
++        json_str(line, "stage", g_build_stage, sizeof g_build_stage);
+         json_str(line, "label", g_build_label, sizeof g_build_label);
+         if (!json_str(line, "detail", g_build_detail, sizeof g_build_detail))
+             g_build_detail[0] = '\0';
+@@ -2595,6 +2609,10 @@ void launcher_picked(const char *path)
+ 
+ void launcher_dropped(const char *path)
+ {
++#ifdef LAUNCHER_HOME
++    home_dropped(path);
++    return;
++#endif
+     if (!path || !*path || !g_release || g_rel != REL_SETUP)
+         return;
+     g_setup_sel = 3;
+@@ -2829,6 +2847,9 @@ static void draw_tab_body(void)
+ #ifdef LAUNCHER_SHOWCASE
+ #include "launcher_showcase.inc"
+ #endif
++#ifdef LAUNCHER_HOME
++#include "launcher_home.inc"
++#endif
+ 
+ static void draw(void)
+ {
+@@ -2992,6 +3013,9 @@ void launcher_init(void)
+         snprintf(g_source, sizeof g_source, "%s", build);
+         release_start_build();
+     }
++#ifdef LAUNCHER_HOME
++    home_init();
++#endif
+ }
+ 
+ /* The window's title. A title's own project names itself (recomp_add_launcher
+@@ -3024,11 +3048,19 @@ int launcher_mouse_button(int button)
+ 
+ void launcher_draw(void)
+ {
++#ifdef LAUNCHER_HOME
++    home_draw();
++    return;
++#endif
+     draw();
+ }
+ 
+ void launcher_key(int key, int shift)
+ {
++#ifdef LAUNCHER_HOME
++    home_key(key, shift);
++    return;
++#endif
+     switch (key) {
+     case LKEY_UP:     nav(0, -1, 0, 0, 0); break;
+     case LKEY_DOWN:   nav(0,  1, 0, 0, 0); break;
+@@ -3043,6 +3075,10 @@ void launcher_key(int key, int shift)
+ 
+ void launcher_char(unsigned ch)
+ {
++#ifdef LAUNCHER_HOME
++    home_char(ch);
++    return;
++#endif
+     if (g_release && g_rel != REL_READY) {
+         setup_char(ch);
+         return;
+@@ -3069,6 +3105,11 @@ void launcher_click(int mx, int my)
+ {
+     int i;
+ 
++#ifdef LAUNCHER_HOME
++    (void)i;
++    home_click(mx, my);
++    return;
++#endif
+     if (g_release && g_rel != REL_READY) {
+         setup_click(mx, my);
+         return;
+@@ -3157,6 +3198,11 @@ void launcher_hover(int mx, int my)
+ {
+     int i;
+ 
++#ifdef LAUNCHER_HOME
++    (void)i;
++    home_hover(mx, my);
++    return;
++#endif
+ #ifdef LAUNCHER_SHOWCASE
+     sc_hover_at(mx, my);
+     if (g_sc_open < 0)
+@@ -3180,6 +3226,11 @@ void launcher_wheel(int rows, int mx, int my)
+ {
+     int last = BIND_TOTAL_ROWS - BIND_ROWS_VISIBLE, top, k;
+ 
++#ifdef LAUNCHER_HOME
++    (void)last; (void)top; (void)k;
++    home_wheel(rows, mx, my);
++    return;
++#endif
+     if (!rows || g_tab != TAB_INPUT || g_capturing)
+         return;
+ #ifdef LAUNCHER_SHOWCASE
+@@ -3203,6 +3254,11 @@ void launcher_tick(void)
+ {
+     int dx, dy, a, b, t;
+ 
++#ifdef LAUNCHER_HOME
++    (void)dx; (void)dy; (void)a; (void)b; (void)t;
++    home_tick();
++    return;
++#endif
+     g_pulse += 0.006;
+     if (g_pulse > 1.0) g_pulse -= 1.0;
+     launcher_art_tick();
+diff --git a/src/launcher/launcher.h b/src/launcher/launcher.h
+index 737b0e1..174bbae 100644
+--- a/src/launcher/launcher.h
++++ b/src/launcher/launcher.h
+@@ -15,7 +15,12 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+-#ifdef LAUNCHER_SHOWCASE
++#if defined(LAUNCHER_HOME)
++/* The home layout (recomp_add_launcher HOME, launcher_home.inc): a front
++ * screen with one Play button, and the settings in sections behind it. */
++#define LAUNCHER_WINDOW_W 960
++#define LAUNCHER_WINDOW_H 660
++#elif defined(LAUNCHER_SHOWCASE)
+ /* The showcase (recomp_add_launcher SHOWCASE): the other native ports' launch
+  * window, the game's art across the top, and its settings in panels. */
+ #define LAUNCHER_WINDOW_W 960
+@@ -67,12 +72,14 @@ void launcher_picked(const char *path);
+  * image dropped on the launcher's icon): the game's source on the setup
+  * screen, as if chosen with Disc image... or Folder... Ignored anywhere else. */
+ void launcher_dropped(const char *path);
++/* 1 while a file is dragged over the window, 0 when it leaves or lands. */
++void launcher_drag(int over);
+ 
+ /* ---- the front end, for launcher.c ---- */
+ 
+ uint64_t lhost_ticks(void);             /* milliseconds, from anywhere */
+ /* Show a folder in the system's file browser (the saves). 1 if it opened. */
+-int lhost_open_folder(const char *path);
++int lhost_open_folder(const char *path);  /* a file, a folder, or an https:// address */
+ int      lhost_key_held(int key);       /* down right now */
+ /* The clipboard's text, its first line or all of it, into `out`. 0 when
+  * there is none. */
+diff --git a/src/launcher/launcher_home.inc b/src/launcher/launcher_home.inc
+new file mode 100644
+index 0000000..a6f7a79
+--- /dev/null
++++ b/src/launcher/launcher_home.inc
+@@ -0,0 +1,2932 @@
++/*
++ * launcher_home.inc -- the home layout (recomp_add_launcher ... HOME).
++ *
++ * Included into launcher.c, before draw(), when LAUNCHER_HOME is defined.
++ * It is a second face on the same launcher: the settings, the bindings, the
++ * self-building release and its HD pack are launcher.c's, and this file only
++ * draws them and turns presses into calls on them.
++ *
++ * The look is the Cat in the Hat Mac Port's (docs/design-refs/launcher-v1 in
++ * the port's repository): a front screen built around one Play button, four
++ * tiles under it, the settings in sections behind them, and a first run that
++ * asks for the disc and builds the game step by step. Everything is usable
++ * with a controller from a sofa: exactly one thing has the focus, B goes
++ * back and never quits, LB and RB move between settings sections, Start
++ * plays from anywhere the game is built.
++ *
++ * How it is put together. Each frame a screen draws itself and, as it goes,
++ * registers what can be focused (h_item: a rectangle and an id). A press
++ * moves the focus to the nearest item in its direction, on the last frame's
++ * items; the mouse hits the same rectangles. A screen names its default
++ * focus first thing, which is what a screen shows when it is entered.
++ *
++ * Colours, sizes and copy are the design's; a title can change the colours
++ * with its THEME header (HOME_*_RGB).
++ */
++
++#include <math.h>
++
++/* ------------------------------------------------------------- tokens */
++
++#ifndef HOME_BG_TOP_RGB
++#define HOME_BG_TOP_RGB      0x1C2440
++#endif
++#ifndef HOME_BG_BOTTOM_RGB
++#define HOME_BG_BOTTOM_RGB   0x131931
++#endif
++#ifndef HOME_BAR_RGB
++#define HOME_BAR_RGB         0x121830
++#endif
++#ifndef HOME_SURFACE_RGB
++#define HOME_SURFACE_RGB     0x252E52
++#endif
++#ifndef HOME_SURFACE_LINE_RGB
++#define HOME_SURFACE_LINE_RGB 0x3A4472
++#endif
++#ifndef HOME_DIVIDER_RGB
++#define HOME_DIVIDER_RGB     0x2A3358
++#endif
++#ifndef HOME_WELL_RGB
++#define HOME_WELL_RGB        0x1F2847
++#endif
++#ifndef HOME_DASHED_RGB
++#define HOME_DASHED_RGB      0x6B7191
++#endif
++#ifndef HOME_TEXT_RGB
++#define HOME_TEXT_RGB        0xFBF6EC
++#endif
++#ifndef HOME_TEXT2_RGB
++#define HOME_TEXT2_RGB       0xD6D9E6
++#endif
++#ifndef HOME_MUTED_RGB
++#define HOME_MUTED_RGB       0xA9AEC4
++#endif
++#ifndef HOME_DISABLED_RGB
++#define HOME_DISABLED_RGB    0x7C83A3
++#endif
++#ifndef HOME_RING_IDLE_RGB
++#define HOME_RING_IDLE_RGB   0x4A5380
++#endif
++#ifndef HOME_RED_TOP_RGB
++#define HOME_RED_TOP_RGB     0xE0352E
++#endif
++#ifndef HOME_RED_BOTTOM_RGB
++#define HOME_RED_BOTTOM_RGB  0xC4241F
++#endif
++#ifndef HOME_YELLOW_RGB
++#define HOME_YELLOW_RGB      0xF5C542
++#endif
++#ifndef HOME_YELLOW_DARK_RGB
++#define HOME_YELLOW_DARK_RGB 0xE9B52F
++#endif
++#ifndef HOME_TEAL_RGB
++#define HOME_TEAL_RGB        0x1D7377
++#endif
++#ifndef HOME_TEAL_LIGHT_RGB
++#define HOME_TEAL_LIGHT_RGB  0x5CC4C8
++#endif
++#ifndef HOME_ERROR_RGB
++#define HOME_ERROR_RGB       0xFF7A70
++#endif
++#ifndef HOME_BUILD_FADE_RGB
++#define HOME_BUILD_FADE_RGB  0x181F3A
++#endif
++/* Who made it, for the front screen's footer and About. */
++#ifndef HOME_STUDIO
++#define HOME_STUDIO "Pushback Games"
++#endif
++/* Where a player reports a disc we have not seen (HS_DISC_UNTESTED). Empty:
++ * the screen says to copy the details, with no link. */
++#ifndef HOME_REPORT_URL
++#define HOME_REPORT_URL ""
++#endif
++/* The game as players call it; the disc's certificate name otherwise. */
++#ifndef HOME_GAME_NAME
++#define HOME_GAME_NAME g_title_name
++#endif
++/* Written under the logo. */
++#ifndef HOME_SUBTITLE
++#define HOME_SUBTITLE "Mac Port"
++#endif
++
++#define H_W        960
++#define H_AREA_H   616                  /* above the hint bar */
++#define H_HINT_H   44
++
++/* ------------------------------------------------------------- state */
++
++typedef enum {
++    HV_FRONT, HV_LOOK, HV_PICTURE, HV_EFFECTS, HV_GAME, HV_CONTROLS, HV_ABOUT,
++    HV_KEYS,                            /* inside Controls: the keyboard */
++    HV_COUNT
++} HomeView;
++
++/* What is on screen. A view above, or one of the release's own screens. */
++typedef enum {
++    HS_FRONT = 1, HS_WELCOME, HS_CHECKING, HS_DISC_WRONG, HS_DISC_UNTESTED, HS_MESSAGE,
++    HS_BUILDING, HS_STOP, HS_FAILED, HS_GET_HD, HS_HD_DOWNLOADING, HS_HD_SPACE,
++    HS_HD_FAILED, HS_HD_READY, HS_LOOK, HS_PICTURE, HS_EFFECTS, HS_GAME, HS_CONTROLS,
++    HS_KEYS, HS_ABOUT, HS_CAPTURE
++} HomeScreen;
++
++/* The ids of things that can be focused. */
++enum {
++    ID_NONE = 0,
++    ID_PLAY = 1, ID_QUIT, ID_BANNER,
++    ID_TILE = 10,                       /* + 0..3 */
++    ID_BTN = 20,                        /* + 0..3: a screen's buttons, left to right */
++    ID_PRESET = 30,                     /* + 0..2 */
++    ID_LINK = 40,
++    ID_ROW = 100                        /* + the row */
++};
++
++#define H_MAX_ITEMS 64
++typedef struct HItem { ThemeRect r; int id; int row; } HItem;
++static HItem h_items[H_MAX_ITEMS], h_items_now[H_MAX_ITEMS];
++static int   h_nitems, h_nitems_now;
++static int   h_focus = -1;              /* an id; -1: the screen's default */
++static int   h_default;
++static int   h_screen_last;
++static HomeView h_view = HV_FRONT, h_back = HV_FRONT;
++static int   h_row_top;                 /* first row shown, on a list that scrolls */
++static int   h_stop_dialog;             /* 2w: over the build */
++static int   h_drag_over;               /* 2h: a file is held over the window */
++static int   h_build_failed;            /* the last build ran and stopped with an error */
++static int   h_refreshing;              /* rebuilding after an update (3l) */
++static int   h_hd_watching;             /* on the HD screen while it downloaded */
++static uint64_t h_ready_at;             /* 2p: when the pack was found ready */
++static int   h_hd_stopping;             /* Cancel asked for; get-hd.sh has not seen it */
++static char  h_toast[96];
++static uint64_t h_toast_at;
++static int   h_pad_was = -1;
++static int   h_forced;                  /* RECOMP_LAUNCHER_SCREEN: a still for a picture */
++static int   h_build_stage_failed = -1; /* which step it stopped on */
++static int   h_mouse_x = -1, h_mouse_y = -1;
++
++/* ------------------------------------------------------------- drawing */
++
++static ThemeRect hr(int x, int y, int w, int h)
++{
++    ThemeRect r;
++    r.x = x; r.y = y; r.w = w; r.h = h;
++    return r;
++}
++
++static ThemeRect h_grow(ThemeRect r, int d)
++{
++    r.x -= d; r.y -= d; r.w += 2 * d; r.h += 2 * d;
++    return r;
++}
++
++static int h_in(ThemeRect r, int x, int y)
++{
++    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
++}
++
++static double h_now_s(void)
++{
++    return lhost_ticks() / 1000.0;
++}
++
++static int h_is_focus(int id)
++{
++    return id && id == (h_focus < 0 ? h_default : h_focus);
++}
++
++static void h_item_row(ThemeRect r, int id, int row)
++{
++    if (h_nitems < H_MAX_ITEMS) {
++        h_items[h_nitems].r = r;
++        h_items[h_nitems].id = id;
++        h_items[h_nitems].row = row;
++        h_nitems++;
++    }
++}
++
++static void h_item(ThemeRect r, int id)
++{
++    h_item_row(r, id, -1);
++}
++
++/* The yellow glow under a focused thing, and the ring around it. `offset`
++ * is the gap between the thing and the ring: 3, 1 for a row, 4 for Play. */
++static void h_focus_glow(ThemeRect r, double radius, int offset, double blur, double spread,
++                         double alpha)
++{
++    theme_rrect_shadow(h_grow(r, offset), radius + offset, 0, 0, blur, spread,
++                       HOME_YELLOW_RGB, alpha);
++}
++
++static void h_focus_ring(ThemeRect r, double radius, int offset)
++{
++    theme_rrect_stroke(h_grow(r, offset + 3), radius + offset + 3, 3, HOME_YELLOW_RGB, 1.0, 0);
++}
++
++static void h_text(ThemeRect r, const char *s, double px, int weight, uint32_t rgb,
++                   ThemeAlign align)
++{
++    theme_text_px(r, s, px, weight, rgb, 1.0, align, 0);
++}
++
++static double h_text_w(const char *s, double px, int weight)
++{
++    return theme_text_px_width(s, px, weight, 0);
++}
++
++static void h_background(void)
++{
++    static const double at[2] = { 0.0, 1.0 };
++    static const uint32_t rgb[2] = { HOME_BG_TOP_RGB, HOME_BG_BOTTOM_RGB };
++    static const double alpha[2] = { 1.0, 1.0 };
++
++    theme_vgrad(hr(0, 0, g_cw, g_ch), 2, at, rgb, alpha);
++}
++
++/* The backdrop over the whole area, drifting a little, washed darker
++ * downwards so Play and the tiles read over it. */
++static int h_backdrop_front(void)
++{
++    static const double at[3] = { 0.0, 0.45, 1.0 };
++    static const uint32_t rgb[3] = { 0x131931, 0x131931, 0x131931 };
++    static const double alpha[3] = { 0.05, 0.30, 0.90 };
++    int w = 0, h = 0;
++    const uint32_t *bd = launcher_art_backdrop(&w, &h);
++    double t, dx;
++
++    if (!bd)
++        return 0;
++    /* 104% and 12 either way over 40 seconds, eased; still for a picture. */
++    t = h_forced ? 0.5 : fmod(h_now_s(), 40.0) / 40.0;
++    dx = -12.0 * cos(t * 2.0 * 3.14159265358979);
++    theme_cover(hr((int)(-19 + dx), -12, 998, 640), bd, w, h, 1.0, 0.5, 0.5, 1.0, 0);
++    theme_vgrad(hr(0, 0, H_W, H_AREA_H), 3, at, rgb, alpha);
++    return 1;
++}
++
++/* The left of the build screen: the backdrop over 400, fading into the
++ * column beside it. */
++static void h_backdrop_left(void)
++{
++    static const double at[2] = { 0.55, 1.0 };
++    static const uint32_t rgb[2] = { HOME_BUILD_FADE_RGB, HOME_BUILD_FADE_RGB };
++    static const double alpha[2] = { 0.0, 1.0 };
++    int w = 0, h = 0;
++    const uint32_t *bd = launcher_art_backdrop(&w, &h);
++
++    if (!bd)
++        return;
++    theme_cover(hr(0, 0, 400, H_AREA_H), bd, w, h, 1.0, 0.0, 0.5, 1.0, 1);
++    theme_hgrad(hr(0, 0, 400, H_AREA_H), 2, at, rgb, alpha);
++}
++
++/* ---- the glyphs: which buttons say what, by what is plugged in ---- */
++
++typedef enum { HG_A, HG_B, HG_START, HG_LB, HG_RB, HG_DPAD, HG_LR, HG_DOWN } HGlyph;
++
++static int h_playstation(void)
++{
++    return g_pad_seen && recomp_pad_first_is_playstation();
++}
++
++/* NULL: the keyboard has nothing for it. */
++static const char *h_glyph(HGlyph g)
++{
++    if (!g_pad_seen) {
++        switch (g) {
++        case HG_A:     return "Return";
++        case HG_B:     return "Esc";
++        case HG_LB:    return "Tab";
++        case HG_RB:    return NULL;
++        case HG_DPAD:  return "\xe2\x86\x90 \xe2\x86\x92";            /* ← → */
++        case HG_LR:    return "\xe2\x86\x90 \xe2\x86\x92";
++        case HG_DOWN:  return "\xe2\x86\x93";                         /* ↓ */
++        default:       return NULL;
++        }
++    }
++    if (h_playstation()) {
++        switch (g) {
++        case HG_A:     return "\xe2\x9c\x95";                         /* ✕ */
++        case HG_B:     return "\xe2\x97\x8b";                         /* ○ */
++        case HG_START: return "Options";
++        case HG_LB:    return "L1";
++        case HG_RB:    return "R1";
++        case HG_DPAD:  return "\xe2\x96\xb2\xe2\x96\xbc";
++        case HG_LR:    return "\xe2\x97\x80 \xe2\x96\xb6";            /* ◀ ▶ */
++        case HG_DOWN:  return "\xe2\x96\xbc";                         /* ▼ */
++        }
++    }
++    switch (g) {
++    case HG_A:     return "A";
++    case HG_B:     return "B";
++    case HG_START: return "Start";
++    case HG_LB:    return "LB";
++    case HG_RB:    return "RB";
++    case HG_DPAD:  return "\xe2\x96\xb2\xe2\x96\xbc";
++    case HG_LR:    return "\xe2\x97\x80 \xe2\x96\xb6";
++    case HG_DOWN:  return "\xe2\x96\xbc";
++    }
++    return NULL;
++}
++
++/* A glyph pill: 24 high, at least 24 wide. Returns its width. */
++static int h_pill(int x, int cy, const char *g, uint32_t rgb)
++{
++    int w = (int)(h_text_w(g, 12, 700) + 12.5);
++    ThemeRect r;
++
++    if (w < 24) w = 24;
++    r = hr(x, cy - 12, w, 24);
++    theme_rrect_stroke(r, 12, 1.5, rgb, 1.0, 0);
++    h_text(r, g, 12, 700, rgb, THEME_CENTRE);
++    return w;
++}
++
++typedef struct HHint { HGlyph g; const char *label; } HHint;
++
++static void h_hint_bar(const HHint *hints, int n, const char *right)
++{
++    ThemeRect bar = hr(0, H_AREA_H, g_cw, H_HINT_H);
++    int i, x = 20, cy = H_AREA_H + H_HINT_H / 2;
++
++    theme_fill(bar, HOME_BAR_RGB, 1.0);
++    theme_fill(hr(0, H_AREA_H, g_cw, 1), HOME_DIVIDER_RGB, 1.0);
++    for (i = 0; i < n; i++) {
++        const char *g = h_glyph(hints[i].g);
++        int w;
++
++        if (!g)
++            continue;
++        /* Two shoulder buttons share one label: LB RB  Section. */
++        w = h_pill(x, cy, g, HOME_TEXT2_RGB);
++        x += w + 8;
++        if (hints[i].g == HG_LB && h_glyph(HG_RB) && i + 1 < n && hints[i + 1].g == HG_RB &&
++            !hints[i].label) {
++            continue;
++        }
++        if (hints[i].label) {
++            double tw = h_text_w(hints[i].label, 15, 400);
++            h_text(hr(x, H_AREA_H, (int)tw + 4, H_HINT_H), hints[i].label, 15, 400,
++                   HOME_TEXT2_RGB, THEME_LEFT);
++            x += (int)tw + 24;
++        }
++    }
++    if (right)
++        h_text(hr(g_cw - 20 - 500, H_AREA_H, 500, H_HINT_H), right, 15, 400,
++               HOME_MUTED_RGB, THEME_RIGHT);
++}
++
++/* ---- buttons ---- */
++
++typedef enum { HB_SECONDARY, HB_PRIMARY, HB_RED } HBStyle;
++
++#define H_BTN_H 48
++
++static int h_button_w(const char *label, const char *tag)
++{
++    double w = h_text_w(label, 18, 600) + 48 + 3;
++
++    if (tag)
++        w += h_text_w(tag, 15, 600) + 8;
++    return (int)(w + 0.5);
++}
++
++static void h_button(ThemeRect r, const char *label, const char *tag, HBStyle st, int id,
++                     double alpha)
++{
++    int focus = h_is_focus(id) && alpha > 0.5;
++    uint32_t text = st == HB_PRIMARY ? HOME_BG_TOP_RGB : HOME_TEXT_RGB;
++    ThemeRect lr = r;
++
++    if (focus)
++        h_focus_glow(r, 12, 3, 24, 5, 0.35);
++    if (st == HB_RED)
++        theme_rrect_grad(r, 12, HOME_RED_TOP_RGB, HOME_RED_BOTTOM_RGB, 1, alpha);
++    else if (st == HB_PRIMARY)
++        theme_rrect(r, 12, HOME_TEXT_RGB, alpha);
++    else {
++        theme_rrect(r, 12, HOME_SURFACE_RGB, alpha);
++        theme_rrect_stroke(r, 12, 1.5, HOME_SURFACE_LINE_RGB, alpha, 0);
++    }
++    if (tag) {
++        double lw = h_text_w(label, 18, 600), tw = h_text_w(tag, 15, 600);
++        int x0 = r.x + (int)((r.w - (lw + 8 + tw)) / 2);
++
++        theme_text_px(hr(x0, r.y, (int)lw + 2, r.h), label, 18, 600, text, alpha, THEME_LEFT, 0);
++        theme_text_px(hr(x0 + (int)lw + 8, r.y + 1, (int)tw + 2, r.h), tag, 15, 600, text,
++                      alpha, THEME_LEFT, 0);
++    } else {
++        theme_text_px(lr, label, 18, 600, text, alpha, THEME_CENTRE, 0);
++    }
++    if (focus)
++        h_focus_ring(r, 12, 3);
++    if (alpha > 0.5)
++        h_item(r, id);
++}
++
++/* A row of buttons centred on cx, 16 apart. */
++typedef struct HBtn { const char *label, *tag; HBStyle st; } HBtn;
++
++static void h_buttons(int cx, int y, const HBtn *b, int n, double alpha)
++{
++    int w[4], total = 0, i, x;
++
++    for (i = 0; i < n; i++) {
++        w[i] = h_button_w(b[i].label, b[i].tag);
++        total += w[i] + (i ? 16 : 0);
++    }
++    x = cx - total / 2;
++    for (i = 0; i < n; i++) {
++        h_button(hr(x, y, w[i], H_BTN_H), b[i].label, b[i].tag, b[i].st, ID_BTN + i, alpha);
++        x += w[i] + 16;
++    }
++}
++
++/* ---- the progress bar: 12 high, round, yellow ---- */
++
++static void h_bar(ThemeRect r, double f, int paused)
++{
++    static const double at[2] = { 0.0, 1.0 };
++    static const uint32_t rgb[2] = { HOME_YELLOW_DARK_RGB, HOME_YELLOW_RGB };
++    static const double alpha[2] = { 1.0, 1.0 };
++    double radius = r.h / 2.0;
++    ThemeRect fr = r;
++
++    theme_rrect(r, radius, HOME_DIVIDER_RGB, 1.0);
++    if (f < 0) f = 0;
++    if (f > 1) f = 1;
++    fr.w = (int)(r.w * f + 0.5);
++    if (fr.w < r.h && f > 0)
++        fr.w = r.h;
++    if (fr.w <= 0)
++        return;
++    if (paused) {
++        theme_rrect(fr, radius, HOME_RING_IDLE_RGB, 1.0);
++    } else {
++        /* The gradient is clipped to the rounded fill by drawing the fill
++         * in yellow and the gradient's darker left end over it. */
++        theme_rrect(fr, radius, HOME_YELLOW_RGB, 1.0);
++        {
++            ThemeRect g = fr;
++            g.x += (int)radius; g.w -= (int)(2 * radius);
++            if (g.w > 0)
++                theme_hgrad(g, 2, at, rgb, alpha);
++            theme_rrect(hr(fr.x, fr.y, (int)(2 * radius), fr.h), radius, HOME_YELLOW_DARK_RGB, 1.0);
++        }
++    }
++}
++
++/* An indeterminate bar: a 35% segment going left to right and back. */
++static void h_bar_busy(ThemeRect r)
++{
++    double t = h_forced ? 0.3 : fmod(h_now_s(), 2.8) / 2.8;
++    double p = t < 0.5 ? t * 2 : 2 - t * 2;
++    int sw = (int)(r.w * 0.35);
++    ThemeRect s = r;
++
++    p = p * p * (3 - 2 * p);
++    theme_rrect(r, r.h / 2.0, HOME_DIVIDER_RGB, 1.0);
++    s.w = sw;
++    s.x = r.x + (int)((r.w - sw) * p);
++    theme_rrect(s, r.h / 2.0, HOME_YELLOW_RGB, 1.0);
++}
++
++/* ---- a checklist step ---- */
++
++typedef enum { HST_WAIT, HST_ACTIVE, HST_DONE, HST_FAILED } HStep;
++
++static void h_step(int x, int y, int w, const char *label, HStep st)
++{
++    ThemeRect pill = hr(x, y, w, 43);
++    double cx = x + 14 + 12, cy = y + 21.5;
++    ThemeRect dot = hr((int)(cx - 12), (int)(cy - 12), 24, 24);
++
++    if (st == HST_ACTIVE) {
++        double pulse = h_forced ? 0.5 : 0.5 + 0.5 * sin(h_now_s() * 2 * 3.14159265 / 1.2);
++
++        theme_rrect(pill, 10, HOME_SURFACE_RGB, 1.0);
++        theme_rrect_shadow(dot, 12, 0, 0, 14, 2, HOME_YELLOW_RGB, 0.25 + 0.25 * pulse);
++        theme_rrect_stroke(dot, 12, 3, HOME_YELLOW_RGB, 1.0, 0);
++    } else if (st == HST_DONE) {
++        theme_rrect(dot, 12, HOME_TEAL_RGB, 1.0);
++        h_text(dot, "\xe2\x9c\x93", 13, 700, HOME_TEXT_RGB, THEME_CENTRE);
++    } else if (st == HST_FAILED) {
++        theme_rrect_stroke(dot, 12, 2, HOME_ERROR_RGB, 1.0, 0);
++        h_text(dot, "!", 13, 700, HOME_ERROR_RGB, THEME_CENTRE);
++    } else {
++        theme_rrect_stroke(dot, 12, 2, HOME_DISABLED_RGB, 1.0, 0);
++    }
++    h_text(hr(x + 14 + 24 + 14, y, w - 66, 43), label, 20, st == HST_ACTIVE ? 600 : 400,
++           st == HST_WAIT ? HOME_DISABLED_RGB : HOME_TEXT_RGB, THEME_LEFT);
++}
++
++/* ---- a box: tiles, cards, the banner, dialogs ---- */
++
++static void h_box(ThemeRect r, double alpha)
++{
++    theme_rrect_shadow(r, 14, 0, 6, 16, 0, 0x000000, 0.25 * alpha);
++    theme_rrect(r, 14, HOME_SURFACE_RGB, alpha);
++    theme_rrect_stroke(r, 14, 1.5, HOME_SURFACE_LINE_RGB, alpha, 0);
++}
++
++static void h_dim(void)
++{
++    theme_fill(hr(0, 0, g_cw, g_ch), 0x0B0F20, 0.62);
++}
++
++/* A 520-wide dialog in the middle of the window, `h` high. Returns it. */
++static ThemeRect h_dialog(int h)
++{
++    ThemeRect d = hr((H_W - 520) / 2, (H_AREA_H - h) / 2, 520, h);
++
++    theme_rrect_shadow(d, 14, 0, 20, 50, 0, 0x000000, 0.45);
++    theme_rrect(d, 14, HOME_SURFACE_RGB, 1.0);
++    theme_rrect_stroke(d, 14, 1.5, HOME_SURFACE_LINE_RGB, 1.0, 0);
++    return d;
++}
++
++static void h_toast_draw(void)
++{
++    double age;
++    double a = 1.0;
++    double tw;
++    ThemeRect r;
++
++    if (!h_toast[0])
++        return;
++    age = (lhost_ticks() - h_toast_at) / 1000.0;
++    if (h_forced) age = 1.0;
++    if (age > 3.43) { h_toast[0] = '\0'; return; }
++    if (age < 0.18) a = age / 0.18;
++    else if (age > 3.18) a = 1.0 - (age - 3.18) / 0.25;
++    tw = h_text_w(h_toast, 17, 400);
++    r = hr(H_W - 24 - (int)tw - 36, 24, (int)tw + 36, 44);
++    theme_rrect_shadow(r, 14, 0, 6, 16, 0, 0x000000, 0.25 * a);
++    theme_rrect(r, 14, HOME_SURFACE_RGB, a);
++    theme_rrect_stroke(r, 14, 1.5, HOME_SURFACE_LINE_RGB, a, 0);
++    theme_text_px(r, h_toast, 17, 400, HOME_TEXT_RGB, a, THEME_CENTRE, 0);
++}
++
++static void h_say(const char *s)
++{
++    snprintf(h_toast, sizeof h_toast, "%s", s);
++    h_toast_at = lhost_ticks();
++}
++
++/* ------------------------------------------------------------- the settings */
++
++/* The Picture rows, under the design's names, over launcher.c's values. */
++static Row h_pic[10];
++static int h_pic_count;
++static const char *const k_h_soften[] = { "Sharp", "As the console", "Off", NULL };
++
++/* The title's rows (recomp_title_rows) split between Effects and Game by
++ * key, each under the name and line the design gives it. */
++typedef struct HTitleRow { const char *key, *label, *help; } HTitleRow;
++static const HTitleRow k_h_effects[] = {
++    { "shadow_soft", "Soft shadows",    "Shadows with gentle edges" },
++    { "post_ao",     "Ambient shading", "Darkens corners and creases" },
++    { "post_bloom",  "Glow",            "Bright things shine a little" },
++    { "post_sharpen","Sharpening",      "Crisper edges" },
++    { "post_rim",    "Rim light",       "A soft outline of light on characters" },
++    { "water",       "Better water",    "Clearer, livelier water" },
++    { NULL, NULL, NULL }
++};
++static const HTitleRow k_h_game[] = {
++    { "skip_movies",         "Skip company logos",           "Go straight to the title screen" },
++    { "pause_in_background", "Pause when in the background", "The game waits while you use another app" },
++    { "hd_textures",         "HD textures",                  "Sharper textures across the whole game" },
++    { NULL, NULL, NULL }
++};
++
++static int h_game_row(const char *key)
++{
++#ifdef LAUNCHER_TITLE_ROWS
++    int i;
++    for (i = 0; i < g_game_count; i++)
++        if (strcmp(recomp_title_rows[i].key, key) == 0)
++            return i;
++#endif
++    (void)key;
++    return -1;
++}
++
++/* A title row set to the value written `value`, if it has one. */
++static void h_game_set(const char *key, const char *value)
++{
++#ifdef LAUNCHER_TITLE_ROWS
++    int i = h_game_row(key), v;
++    if (i < 0)
++        return;
++    for (v = 0; recomp_title_rows[i].values[v]; v++)
++        if (strcmp(recomp_title_rows[i].values[v], value) == 0) {
++            g_game_index[i] = v;
++            return;
++        }
++#endif
++    (void)key; (void)value;
++}
++
++static int h_game_is(const char *key, const char *value)
++{
++#ifdef LAUNCHER_TITLE_ROWS
++    int i = h_game_row(key);
++    if (i < 0)
++        return 1;                       /* nothing to differ */
++    return strcmp(recomp_title_rows[i].values[g_game_index[i]], value) == 0;
++#else
++    (void)key; (void)value;
++    return 1;
++#endif
++}
++
++static int h_game_on(const char *key)
++{
++#ifdef LAUNCHER_TITLE_ROWS
++    int i = h_game_row(key);
++    return i >= 0 && g_game_index[i] > 0;
++#else
++    (void)key;
++    return 0;
++#endif
++}
++
++static void h_build_rows(void)
++{
++    Row *r = h_pic;
++
++    memset(h_pic, 0, sizeof h_pic);
++    r->label = "Resolution";
++    r->kind = ROW_INT; r->lo = 1; r->hi = 4; r->ival = &g_settings.resolution_scale; r++;
++#ifndef LAUNCHER_NO_WIDESCREEN
++    r->label = "Widescreen";
++    r->help = "Play at 16:9. The camera widens so you see more.";
++    r->kind = ROW_BOOL; r->ival = &g_widescreen; r++;
++#endif
++    r->label = "Full screen";
++    r->help = "Fill the screen. \xe2\x8c\xa5" "Enter switches while playing.";
++    r->kind = ROW_BOOL; r->ival = &g_settings.fullscreen; r++;
++    r->label = "Texture sharpness";
++    r->help = "Sharper floors, walls and roads seen at an angle.";
++    r->kind = ROW_INT; r->lo = 1; r->hi = 16; r->ival = &g_settings.anisotropy; r++;
++    r->label = "Console softening";
++    r->help = "The Xbox blurred its picture a little. Sharp keeps the effect crisp;"
++              " As the console keeps the soft look.";
++    r->kind = ROW_CHOICE; r->choices = k_h_soften; r->ival = &g_soften_index; r++;
++    r->label = "Frame rate";
++    r->help = "Adaptive plays at 60, as the console did. F10 changes it while playing.";
++    r->kind = ROW_CHOICE; r->choices = k_frame_caps; r->ival = &g_frame_cap_index; r++;
++    r->label = "Smooth motion";
++    r->help = "Draws extra frames between the game's own. Best on a 120 Hz display.";
++    r->kind = ROW_INT; r->lo = 1; r->hi = 4; r->ival = &g_settings.frame_interp; r++;
++    r->label = "Match my display's refresh";
++    r->help = "In full screen on a ProMotion or adaptive-sync display: smooth, with no judder.";
++    r->kind = ROW_BOOL; r->ival = &g_settings.vrr; r++;
++    r->label = "Show frame rate";
++    r->help = "F9 shows or hides it while playing.";
++    r->kind = ROW_BOOL; r->ival = &g_settings.fps_overlay; r++;
++    h_pic_count = (int)(r - h_pic);
++}
++
++static void h_pic_value(const Row *r, char *out, size_t n)
++{
++    if (r->ival == &g_settings.resolution_scale)
++        snprintf(out, n, "%dx", *r->ival);
++    else if (r->ival == &g_settings.anisotropy)
++        snprintf(out, n, *r->ival <= 1 ? "Off" : "%dx", *r->ival);
++    else if (r->ival == &g_settings.frame_interp)
++        snprintf(out, n, *r->ival <= 1 ? "Off" : "%dx", *r->ival);
++    else if (r->ival == &g_frame_cap_index)
++        snprintf(out, n, "%s", frame_cap_label(*r->ival));
++    else if (r->kind == ROW_CHOICE)
++        snprintf(out, n, "%s", r->choices[*r->ival]);
++    else
++        snprintf(out, n, "%s", *r->ival ? "On" : "Off");
++}
++
++/* Texture sharpness goes 1, 2, 4, 8, 16, as the hardware does. */
++static void h_pic_move(Row *r, int d)
++{
++    if (r->ival == &g_settings.anisotropy) {
++        int v = *r->ival;
++        if (d > 0) v = v < 2 ? 2 : v * 2;
++        else v = v <= 2 ? 1 : v / 2;
++        if (v > 16) v = 16;
++        *r->ival = v;
++        return;
++    }
++    row_move(r, d);
++}
++
++/* A title row's value as the design says it: a two-way row whose first
++ * value is "0" or "none" is Off / On, whatever the title calls it. */
++static void h_title_value(int i, char *out, size_t n)
++{
++#ifdef LAUNCHER_TITLE_ROWS
++    const RecompTitleRow *t = &recomp_title_rows[i];
++    int k = 0;
++
++    while (t->values[k]) k++;
++    if (k == 2 && (!strcmp(t->values[0], "0") || !strcmp(t->values[0], "none")))
++        snprintf(out, n, "%s", g_game_index[i] ? "On" : "Off");
++    else
++        snprintf(out, n, "%s", t->labels[g_game_index[i]]);
++#else
++    (void)i; snprintf(out, n, "?");
++#endif
++}
++
++/* ---- presets ---- */
++
++enum { HP_ORIGINAL, HP_RECOMMENDED, HP_MAXIMUM, HP_COUNT, HP_CUSTOM = -1 };
++
++typedef struct HPreset {
++    const char *name, *line, *sentence, *thumb;
++    int res, wide, aniso, soften;       /* soften: index into k_soften_values */
++    const char *shadow, *ao, *bloom, *sharpen, *rim, *water;
++} HPreset;
++
++static const HPreset k_h_presets[HP_COUNT] = {
++    { "Original", "As it was on the Xbox",
++      "As it was on the Xbox: 4:3, original resolution, no effects.", "preset-original",
++      1, 0, 1, 1, "0", "0", "0", "0", "0", "0" },
++    { "Recommended", "The best balance",
++      "Sharp, widescreen, with soft lighting. The best balance.", "preset-recommended",
++      3, 1, 16, 0, "1.5", "1", "1", "0.40", "0", "1" },
++    { "Maximum", "Needs a recent Mac",
++      "4x resolution and every effect on. Needs a recent Mac.", "preset-maximum",
++      4, 1, 16, 0, "1.5", "1", "1", "0.40", "0.30", "1" },
++};
++
++static int h_preset_now(void)
++{
++    int p;
++
++    for (p = 0; p < HP_COUNT; p++) {
++        const HPreset *s = &k_h_presets[p];
++        if (g_settings.resolution_scale != s->res || g_settings.anisotropy != s->aniso ||
++            g_soften_index != s->soften)
++            continue;
++#ifndef LAUNCHER_NO_WIDESCREEN
++        if (g_widescreen != s->wide)
++            continue;
++#endif
++        if (!h_game_is("shadow_soft", s->shadow) || !h_game_is("post_ao", s->ao) ||
++            !h_game_is("post_bloom", s->bloom) || !h_game_is("post_sharpen", s->sharpen) ||
++            !h_game_is("post_rim", s->rim) || !h_game_is("water", s->water))
++            continue;
++        return p;
++    }
++    return HP_CUSTOM;
++}
++
++static void h_save(void)
++{
++    if (h_forced)
++        return;
++    settings_save();
++    bindings_save();
++}
++
++static void h_preset_apply(int p)
++{
++    const HPreset *s = &k_h_presets[p];
++
++    g_settings.resolution_scale = s->res;
++    g_settings.anisotropy = s->aniso;
++    g_soften_index = s->soften;
++#ifndef LAUNCHER_NO_WIDESCREEN
++    g_widescreen = s->wide;
++#endif
++    h_game_set("shadow_soft", s->shadow);
++    h_game_set("post_ao", s->ao);
++    h_game_set("post_bloom", s->bloom);
++    h_game_set("post_sharpen", s->sharpen);
++    h_game_set("post_rim", s->rim);
++    h_game_set("water", s->water);
++    h_save();
++}
++
++/* A section back to the title's defaults. */
++static void h_restore(HomeView v)
++{
++    RecompSettings d;
++    int i;
++
++    title_defaults();
++    recomp_settings_defaults(&d);
++    if (v == HV_PICTURE) {
++        g_settings.resolution_scale = d.resolution_scale;
++        g_settings.fullscreen = d.fullscreen;
++        g_settings.anisotropy = d.anisotropy;
++        g_settings.frame_interp = d.frame_interp;
++        g_settings.vrr = d.vrr;
++        g_settings.fps_overlay = d.fps_overlay;
++#ifndef LAUNCHER_NO_WIDESCREEN
++        g_widescreen = d.widescreen;
++#endif
++        g_soften_index = 0;
++        for (i = 0; k_soften_values[i]; i++)
++            if (strcasecmp(d.post_soften, k_soften_values[i]) == 0)
++                g_soften_index = i;
++        g_frame_cap_index = 0;
++        for (i = 0; k_frame_caps[i]; i++)
++            if (strcasecmp(d.frame_cap, k_frame_caps[i]) == 0)
++                g_frame_cap_index = i;
++    } else if (v == HV_EFFECTS || v == HV_GAME) {
++        const HTitleRow *t = v == HV_EFFECTS ? k_h_effects : k_h_game;
++        for (; t->key; t++) {
++            const char *dv = recomp_title_setting_default(t->key);
++            if (dv)
++                h_game_set(t->key, dv);
++        }
++    } else if (v == HV_CONTROLS || v == HV_KEYS) {
++        BindConfig b;
++        bind_defaults(&b);
++        for (i = 0; i < BIND_CONTROLS; i++) {
++            if (v == HV_CONTROLS)
++                memcpy(g_bind.port[0].pad_src[i], b.port[0].pad_src[i], BIND_SOURCE_LEN);
++            else {
++                memcpy(g_bind.port[0].key_src[i], b.port[0].key_src[i], BIND_SOURCE_LEN);
++                memcpy(g_bind.port[0].key_more[i], b.port[0].key_more[i], BIND_MORE_LEN);
++            }
++        }
++        if (v == HV_KEYS) {
++            g_settings.mouse_look = d.mouse_look;
++            g_settings.mouse_sensitivity = d.mouse_sensitivity;
++        }
++        g_bind_dirty = 1;
++    }
++    h_save();
++}
++
++/* ------------------------------------------------------------- the state */
++
++static int h_built(void)
++{
++    return !g_release || g_rel == REL_READY || g_rel == REL_HD || g_rel == REL_DONE;
++}
++
++/* The disc is the one thing missing: the front screen, waiting for it. */
++static int h_disc_moved(void)
++{
++    return g_release && g_rel == REL_SETUP && g_rel_moved && !g_rel_error[0];
++}
++
++static int h_hd_busy(void)
++{
++    return !strcmp(g_hd_state, "downloading") || !strcmp(g_hd_state, "unpacking");
++}
++
++static HomeScreen h_hd_screen(void)
++{
++    if (g_hd_ready)
++        return HS_HD_READY;
++    if (h_hd_busy())
++        return HS_HD_DOWNLOADING;
++    if (!strcmp(g_hd_state, "error"))
++        return strstr(g_hd_error, "space") ? HS_HD_SPACE : HS_HD_FAILED;
++    return HS_GET_HD;
++}
++
++static HomeScreen h_screen_of(HomeView v)
++{
++    switch (v) {
++    case HV_LOOK:     return HS_LOOK;
++    case HV_PICTURE:  return HS_PICTURE;
++    case HV_EFFECTS:  return HS_EFFECTS;
++    case HV_GAME:     return HS_GAME;
++    case HV_CONTROLS: return HS_CONTROLS;
++    case HV_KEYS:     return HS_KEYS;
++    case HV_ABOUT:    return HS_ABOUT;
++    default:          return HS_FRONT;
++    }
++}
++
++static HomeScreen h_screen(void)
++{
++    if (h_ready_at && (h_forced || lhost_ticks() - h_ready_at < 2000))
++        return HS_HD_READY;
++    if (g_release && g_rel != REL_READY) {
++        if (g_rel == REL_BUILDING || g_rel == REL_DONE) {
++            if (g_rel_relinking)
++                return HS_CHECKING;
++            return h_stop_dialog ? HS_STOP : HS_BUILDING;
++        }
++        if (g_rel == REL_HD)
++            return h_hd_screen();
++        if (h_disc_moved())
++            return HS_FRONT;
++        if (g_rel_error[0]) {
++            if (g_rel_unsupported)
++                return strstr(g_rel_error, "SHA-1") &&
++                       strstr(g_rel_error, g_title_name) &&
++                       strstr(strstr(g_rel_error, "Its ") ? strstr(g_rel_error, "Its ") : "",
++                              g_title_name)
++                       ? HS_DISC_UNTESTED : HS_DISC_WRONG;
++            return h_build_failed ? HS_FAILED : HS_MESSAGE;
++        }
++        return HS_WELCOME;
++    }
++    if (g_capturing)
++        return HS_CAPTURE;
++    return h_screen_of(h_view);
++}
++
++/* What the builder's message says the disc is: "Its default.xbe is NAME
++ * (ID, REGION), SHA-1 X." Each part, or empty. */
++static void h_disc_found(char *title, size_t tn, char *region, size_t rn, char *sha, size_t sn)
++{
++    const char *p = strstr(g_rel_error, "Its "), *is, *paren, *comma, *close, *s;
++
++    title[0] = region[0] = sha[0] = '\0';
++    if (!p || !(is = strstr(p, " is ")))
++        return;
++    is += 4;
++    paren = strstr(is, " (");
++    s = strstr(is, ", SHA-1 ");
++    if (paren && (!s || paren < s)) {
++        snprintf(title, tn, "%.*s", (int)(paren - is), is);
++        comma = strstr(paren, ", ");
++        close = strchr(paren, ')');
++        if (comma && close && comma < close)
++            snprintf(region, rn, "%.*s", (int)(close - comma - 2), comma + 2);
++    } else if (s) {
++        snprintf(title, tn, "%.*s", (int)(s - is), is);
++    }
++    if (s) {
++        s += 8;
++        snprintf(sha, sn, "%.*s", (int)strspn(s, "0123456789abcdefABCDEF"), s);
++    }
++}
++
++/* The four steps of a build, from the builder's stages. */
++static const char *const k_h_steps[4] = {
++    "Reading your disc", "Preparing the game", "Building", "Finishing"
++};
++static const char *const k_h_steps_while[4] = {
++    "reading your disc", "preparing the game", "building", "finishing"
++};
++
++static int h_step_of(const char *stage)
++{
++    if (!strcmp(stage, "game") || !strcmp(stage, "check"))
++        return 0;
++    if (!strcmp(stage, "lift") || !strcmp(stage, "configure"))
++        return 1;
++    if (!strcmp(stage, "compile"))
++        return 2;
++    if (!strcmp(stage, "install"))
++        return 3;
++    return 0;
++}
++
++static void h_eta(double done, double total_s, char *out, size_t n)
++{
++    (void)done;
++    if (total_s <= 0) {
++        out[0] = '\0';
++        return;
++    }
++    if (total_s < 50)
++        snprintf(out, n, "Less than a minute left");
++    else if (total_s < 90)
++        snprintf(out, n, "About 1 minute left");
++    else
++        snprintf(out, n, "About %d minutes left", (int)(total_s / 60 + 0.5));
++}
++
++/* ------------------------------------------------------------- actions */
++
++static void h_play(void)
++{
++    if (!h_built() || h_disc_moved() || h_forced)
++        return;
++    do_play();
++}
++
++static void h_open_view(HomeView v, HomeView back, int focus)
++{
++    h_view = v;
++    h_back = back;
++    h_focus = focus;
++    h_row_top = 0;
++    h_screen_last = 0;                  /* entered: the default focus again */
++    if (focus > 0)
++        h_screen_last = h_screen_of(v);
++}
++
++static void h_pick_disc(int folder)
++{
++    if (!lhost_pick(folder))
++        h_say("No file dialog here. Drop the disc image on the window.");
++}
++
++static void h_write_flag(const char *name)
++{
++    char path[LAUNCHER_PATH + 32];
++    FILE *f;
++
++    snprintf(path, sizeof path, "%s/%s", g_user_dir, name);
++    f = fopen(path, "wb");
++    if (f) {
++        fputs("1\n", f);
++        fclose(f);
++    }
++}
++
++static void h_remove_flag(const char *name)
++{
++    char path[LAUNCHER_PATH + 32];
++
++    snprintf(path, sizeof path, "%s/%s", g_user_dir, name);
++    remove(path);
++}
++
++static void h_hd_download(void)
++{
++    h_remove_flag("hd-stop");
++    h_hd_stopping = 0;
++    hd_start_download();
++    h_hd_watching = 1;
++}
++
++/* Play now on an HD screen: the download, if any, carries on. Put off when
++ * it was never started, so the next launch opens on the front screen. */
++static void h_hd_play_now(void)
++{
++    if (!g_hd_state[0])
++        h_write_flag("hd-later");
++    g_hd_skipped = 1;
++    g_rel = REL_READY;
++    h_hd_watching = 0;
++    h_play();
++}
++
++/* Cancel the download: get-hd.sh stops when it sees hd-stop, keeps what it
++ * has for the next time, and the front screen offers HD again. */
++static void h_hd_cancel(void)
++{
++    char path[LAUNCHER_PATH + 32];
++
++    h_write_flag("hd-stop");
++    snprintf(path, sizeof path, "%s/hd-status.json", g_user_dir);
++    remove(path);
++    h_hd_stopping = 1;
++    g_hd_state[0] = '\0';
++    g_hd_skipped = 1;
++    g_rel = REL_READY;
++    h_hd_watching = 0;
++    h_open_view(HV_FRONT, HV_FRONT, ID_TILE + 1);
++}
++
++static void h_cancel_build(void)
++{
++    if (!g_build_cancelled) {
++        g_build_cancelled = 1;
++        lhost_job_cancel();
++    }
++    h_stop_dialog = 0;
++}
++
++static void h_open_log(void)
++{
++    char path[LAUNCHER_PATH + 32];
++
++    snprintf(path, sizeof path, "%s/build.log", g_user_dir);
++    lhost_open_folder(path);
++}
++
++static void h_copy_details(void)
++{
++    char title[128], region[64], sha[64], text[600];
++
++    h_disc_found(title, sizeof title, region, sizeof region, sha, sizeof sha);
++    snprintf(text, sizeof text, "Title: %s\nRegion: %s\nSHA-1: %s\nLauncher: %s %s\n",
++             title, region, sha, launcher_title(), g_release_version);
++    if (lhost_copy(text))
++        h_say("Copied");
++}
++
++/* The HD tile: what it says, and where it goes. */
++static int h_hd_offer(void)
++{
++    return g_release && g_hd_have && !g_hd_ready && !h_hd_busy();
++}
++
++static void h_hd_tile(void)
++{
++    if (h_hd_offer()) {
++        g_hd_skipped = 0;
++        g_rel = REL_HD;
++        return;
++    }
++    h_open_view(HV_GAME, HV_FRONT, ID_ROW + 2);
++}
++
++/* ------------------------------------------------------------- screens */
++
++/* ---- 2a to 2f: the front screen ---- */
++
++static void h_tile(ThemeRect r, int id, const char *label, const char *value, int kind,
++                   double progress)
++{
++    /* kind: 0 plain, 1 downloading (a line under the value), 2 the HD offer,
++     * 3 a controller (a dot before the label when one is connected). */
++    int focus = h_is_focus(id);
++    ThemeRect lr = hr(r.x + 16, r.y + 16, r.w - 32, 19);
++    ThemeRect vr = hr(r.x + 16, r.y + 16 + 19 + 6, r.w - 32, 23);
++
++    if (focus)
++        h_focus_glow(r, 14, 3, 24, 5, 0.35);
++    theme_rrect_shadow(r, 14, 0, 6, 16, 0, 0x000000, 0.25);
++    theme_rrect(r, 14, HOME_SURFACE_RGB, 1.0);
++    if (kind == 2)
++        theme_rrect_stroke(r, 14, 1.5, HOME_TEAL_LIGHT_RGB, 1.0, 5);
++    else
++        theme_rrect_stroke(r, 14, 1.5, HOME_SURFACE_LINE_RGB, 1.0, 0);
++    if (kind == 3 && g_pad_seen) {
++        theme_rrect(hr(lr.x, lr.y + 6, 8, 8), 4, HOME_TEAL_LIGHT_RGB, 1.0);
++        lr.x += 14; lr.w -= 14;
++    }
++    h_text(lr, label, 15, 400, kind == 2 ? HOME_TEAL_LIGHT_RGB : HOME_MUTED_RGB, THEME_LEFT);
++    h_text(vr, value, 18, 600, kind == 2 ? HOME_TEAL_LIGHT_RGB : HOME_TEXT_RGB, THEME_LEFT);
++    if (kind == 1)
++        h_bar(hr(vr.x, vr.y + vr.h + 8, vr.w, 6), progress, 0);
++    if (focus)
++        h_focus_ring(r, 14, 3);
++    h_item(r, id);
++}
++
++static void h_pad_name(char *out, size_t n)
++{
++    int i;
++
++    out[0] = '\0';
++    for (i = 0; i < RECOMP_PAD_SLOTS && !out[0]; i++)
++        recomp_pad_name(i, out, n);
++    if (!out[0])
++        snprintf(out, n, g_pad_seen ? "Controller" : "Keyboard");
++}
++
++static void h_draw_front(void)
++{
++    int moved = h_disc_moved();
++    int banner = moved;
++    int gap = banner ? 20 : 40;
++    int banner_h = 74;
++    int total = 203 + gap + 96 + gap + 108 + (banner ? banner_h + gap : 0);
++    int y = banner ? 20 : (H_AREA_H - 48 - total) / 2;
++    int lw = 0, lh = 0, art;
++    const uint32_t *logo = launcher_art_logo(&lw, &lh);
++    ThemeRect play, r;
++    char value[96], ver[128];
++    int i;
++
++    h_default = moved ? ID_BANNER : ID_PLAY;
++    h_background();
++    art = h_backdrop_front();
++
++    if (banner) {
++        ThemeRect b = hr((H_W - 864) / 2, y, 864, banner_h);
++        int bw = h_button_w("Show me where it is", NULL);
++
++        h_box(b, 1.0);
++        h_text(hr(b.x + 16, b.y + 12, 600, 27), "Your disc image has moved.", 22, 400,
++               HOME_TEXT_RGB, THEME_LEFT);
++        h_text(hr(b.x + 16, b.y + 12 + 29, 640, 20),
++               "Nothing needs rebuilding. Your saves and HD textures are kept.", 15, 400,
++               HOME_MUTED_RGB, THEME_LEFT);
++        h_button(hr(b.x + b.w - 16 - bw, b.y + (b.h - H_BTN_H) / 2, bw, H_BTN_H),
++                 "Show me where it is", NULL, HB_PRIMARY, ID_BANNER, 1.0);
++        y += banner_h + 16;
++    }
++
++    /* The logo with the subtitle under it; or the name, written. */
++    if (logo && art) {
++        ThemeRect drawn;
++
++        theme_picture_ex(hr((H_W - 440) / 2, y, 440, 178), logo, lw, lh, THEME_CENTRE, 1.0, 2,
++                         &drawn);
++        h_text(hr(0, y + 178 + 4, H_W, 21), HOME_SUBTITLE, 17, 400, HOME_MUTED_RGB, THEME_CENTRE);
++    } else {
++        theme_text_px(hr(0, y + 50, H_W, 62), g_title_name, 56, 800, HOME_TEXT_RGB, 1.0,
++                      THEME_CENTRE, -2);
++        h_text(hr(0, y + 118, H_W, 24), HOME_SUBTITLE, 19, 500, HOME_MUTED_RGB, THEME_CENTRE);
++    }
++    y += 203 + gap;
++
++    /* Play. */
++    play = hr((H_W - 360) / 2, y, 360, 96);
++    if (h_is_focus(ID_PLAY))
++        h_focus_glow(play, 18, 4, 28, 6, 0.40);
++    theme_rrect_shadow(play, 18, 0, 10, 24, 0, 0x000000, 0.35);
++    theme_rrect_grad(play, 18, HOME_RED_TOP_RGB, HOME_RED_BOTTOM_RGB, 1, moved ? 0.35 : 1.0);
++    theme_text_px(play, "Play", 40, 700, HOME_TEXT_RGB, moved ? 0.35 : 1.0, THEME_CENTRE, -1);
++    if (h_is_focus(ID_PLAY))
++        h_focus_ring(play, 18, 4);
++    if (!moved)
++        h_item(play, ID_PLAY);
++    y += 96 + gap;
++
++    /* The tiles. */
++    {
++        int x0 = (H_W - (4 * 204 + 3 * 16)) / 2;
++        int p = h_preset_now();
++
++        h_tile(hr(x0, y, 204, 108), ID_TILE + 0, "Look",
++               p == HP_CUSTOM ? "Custom" : k_h_presets[p].name, 0, 0);
++        r = hr(x0 + 220, y, 204, 108);
++        if (g_release && g_hd_have && h_hd_busy()) {
++            double f = g_hd_total > 0 ? g_hd_done / g_hd_total : 0;
++            snprintf(value, sizeof value, !strcmp(g_hd_state, "unpacking")
++                     ? "Finishing" : "Downloading %d%%", (int)(f * 100));
++            h_tile(r, ID_TILE + 1, "HD textures", value, 1, f);
++        } else if (h_hd_offer()) {
++            char size[32];
++            char label[64];
++            hd_size_text(g_hd_total > 0 ? g_hd_total : 1.4e9, size, sizeof size);
++            snprintf(label, sizeof label, "Sharper, %s", size);
++            h_tile(r, ID_TILE + 1, label, "Get HD textures", 2, 0);
++        } else {
++            h_tile(r, ID_TILE + 1, "HD textures", h_game_on("hd_textures") ? "On" : "Off", 0, 0);
++        }
++        h_pad_name(value, sizeof value);
++        h_tile(hr(x0 + 440, y, 204, 108), ID_TILE + 2, "Controller", value, 3, 0);
++        h_tile(hr(x0 + 660, y, 204, 108), ID_TILE + 3, "Settings", "Everything else", 0, 0);
++    }
++
++    /* The footer: Quit, and who made it. */
++    {
++        ThemeRect q = hr(40, H_AREA_H - 13 - 23, (int)h_text_w("Quit", 18, 400) + 16, 23);
++
++        q.x -= 8;
++        if (h_is_focus(ID_QUIT))
++            h_focus_glow(q, 8, 2, 16, 3, 0.35);
++        h_text(q, "Quit", 18, 400, HOME_TEXT_RGB, THEME_CENTRE);
++        if (h_is_focus(ID_QUIT))
++            h_focus_ring(q, 8, 2);
++        h_item(q, ID_QUIT);
++        snprintf(ver, sizeof ver, "%s \xc2\xb7 v%s", HOME_STUDIO,
++                 g_release_version[0] ? g_release_version : "dev");
++        h_text(hr(H_W - 40 - 400, H_AREA_H - 13 - 23, 400, 23), ver, 18, 400, HOME_TEXT_RGB,
++               THEME_RIGHT);
++    }
++
++    {
++        HHint hints[2];
++        int n = 0;
++
++        hints[n].g = g_pad_seen ? HG_A : HG_DPAD;
++        hints[n].label = g_pad_seen ? "Choose" : "Move";
++        n++;
++        if (g_pad_seen && !moved) {
++            hints[n].g = HG_START; hints[n].label = "Play"; n++;
++        } else if (!g_pad_seen) {
++            hints[n].g = HG_A; hints[n].label = "Choose"; n++;
++        }
++        h_hint_bar(hints, n, g_pad_seen ? NULL : "Connect a controller at any time");
++    }
++    (void)i;
++}
++
++/* ---- the screens with one centred column ---- */
++
++static void h_heading(int y, const char *s)
++{
++    theme_text_px(hr(40, y, H_W - 80, 40), s, 36, 700, HOME_TEXT_RGB, 1.0, THEME_CENTRE, -1);
++}
++
++static void h_line(int y, const char *s, double px, uint32_t rgb)
++{
++    theme_text_px_wrapped(hr(60, y, H_W - 120, (int)(px * 2.6)), s, px, 400, rgb, 1.0,
++                          THEME_CENTRE, 1.25);
++}
++
++static void h_hints_choose_back(int back, int play)
++{
++    HHint h[3];
++    int n = 0;
++
++    h[n].g = HG_A; h[n].label = "Choose"; n++;
++    if (back) { h[n].g = HG_B; h[n].label = back == 2 ? "Keep building" : "Back"; n++; }
++    if (play && g_pad_seen) { h[n].g = HG_START; h[n].label = "Play now"; n++; }
++    h_hint_bar(h, n, NULL);
++}
++
++static void h_draw_welcome(void)
++{
++    ThemeRect z = hr(168, 166, 624, 234);
++    HBtn b[2] = { { "Choose disc image\xe2\x80\xa6", NULL, HB_PRIMARY },
++                  { "Choose folder\xe2\x80\xa6", NULL, HB_SECONDARY } };
++
++    h_default = ID_BTN;
++    h_background();
++    h_heading(106, "Add your copy of the game");
++    if (h_drag_over) {
++        theme_rrect_shadow(z, 20, 0, 0, 30, 6, HOME_YELLOW_RGB, 0.30);
++        theme_rrect(z, 20, HOME_WELL_RGB, 1.0);
++        theme_rrect(z, 20, HOME_YELLOW_RGB, 0.12);
++        theme_rrect_stroke(z, 20, 3, HOME_YELLOW_RGB, 1.0, 0);
++        h_text(z, "Let go to add it", 28, 400, HOME_TEXT_RGB, THEME_CENTRE);
++    } else {
++        theme_rrect(z, 20, HOME_WELL_RGB, 1.0);
++        theme_rrect_stroke(z, 20, 2, HOME_DASHED_RGB, 1.0, 8);
++        h_text(z, "Drop a disc image (.iso) or a folder here", 24, 400, HOME_TEXT_RGB,
++               THEME_CENTRE);
++    }
++    h_buttons(H_W / 2, 420, b, 2, h_drag_over ? 0.35 : 1.0);
++    if (g_rel_note[0])
++        theme_text_px_wrapped(hr(60, 487, H_W - 120, 50), g_rel_note, 18, 400, HOME_MUTED_RGB, 1.0,
++                              THEME_CENTRE, 1.25);
++    else
++    {
++        char need[200];
++        snprintf(need, sizeof need, "You need your own copy of %s for the original Xbox."
++                 " Nothing is uploaded.", HOME_GAME_NAME);
++        h_text(hr(0, 487, H_W, 23), need, 18, 400, HOME_MUTED_RGB, THEME_CENTRE);
++    }
++    h_hints_choose_back(0, 0);
++}
++
++static void h_draw_checking(void)
++{
++    int y = (H_AREA_H - (40 + 20 + 12 + 20 + 23)) / 2;
++
++    h_default = ID_NONE;
++    h_background();
++    h_heading(y, "Checking your disc\xe2\x80\xa6");
++    y += 60;
++    h_bar_busy(hr((H_W - 420) / 2, y, 420, 12));
++    y += 32;
++    h_line(y, "Nothing is uploaded. This stays on your Mac.", 18, HOME_MUTED_RGB);
++    {
++        HHint h[1] = { { HG_B, "Cancel" } };
++        h_hint_bar(h, 1, NULL);
++    }
++}
++
++static void h_draw_disc_wrong(void)
++{
++    char title[128], region[64], sha[64], line[200];
++    HBtn b[1] = { { "Choose a different disc", NULL, HB_PRIMARY } };
++
++    h_default = ID_BTN;
++    h_background();
++    h_disc_found(title, sizeof title, region, sizeof region, sha, sizeof sha);
++    h_heading(title[0] ? 190 : 218, "This isn't the right disc");
++    if (title[0]) {
++        snprintf(line, sizeof line, "It looks like: %s.", title);
++        h_text(hr(0, 249, H_W, 26), line, 21, 400, HOME_TEXT_RGB, THEME_CENTRE);
++    }
++    snprintf(line, sizeof line, "You need %s for the original Xbox.", HOME_GAME_NAME);
++    h_text(hr(0, title[0] ? 280 : 270, H_W, 26), line, 21, 400, HOME_MUTED_RGB, THEME_CENTRE);
++    h_buttons(H_W / 2, 350, b, 1, 1.0);
++    h_hints_choose_back(1, 0);
++}
++
++static void h_draw_disc_untested(void)
++{
++    char title[128], region[64], sha[64], line[200];
++    HBtn b[2] = { { "Choose a different disc", NULL, HB_PRIMARY },
++                  { "Copy details", NULL, HB_SECONDARY } };
++    ThemeRect box = hr((H_W - 560) / 2, 259, 560, 95);
++
++    h_default = ID_BTN;
++    h_background();
++    h_disc_found(title, sizeof title, region, sizeof region, sha, sizeof sha);
++    h_heading(153, "We haven't tested this version");
++    h_text(hr(0, 212, H_W, 26), "It's the right game, but a version we haven't seen yet.", 21,
++           400, HOME_TEXT_RGB, THEME_CENTRE);
++    h_box(box, 1.0);
++    snprintf(line, sizeof line, "Title: %s", title[0] ? title : "\xe2\x80\xa6");
++    h_text(hr(box.x + 18, box.y + 13, box.w - 36, 23), line, 18, 400, HOME_TEXT_RGB, THEME_LEFT);
++    snprintf(line, sizeof line, "Region: %s", region[0] ? region : "\xe2\x80\xa6");
++    h_text(hr(box.x + 18, box.y + 36, box.w - 36, 23), line, 18, 400, HOME_TEXT_RGB, THEME_LEFT);
++    snprintf(line, sizeof line, "SHA-1: %s", sha[0] ? sha : "\xe2\x80\xa6");
++    h_text(hr(box.x + 18, box.y + 58, box.w - 36, 23), line, 18, 400, HOME_TEXT_RGB, THEME_LEFT);
++    h_buttons(H_W / 2, 373, b, 2, 1.0);
++    if (HOME_REPORT_URL[0]) {
++        const char *t = "Report it on GitHub";
++        int tw = (int)h_text_w(t, 18, 400);
++        ThemeRect l = hr((H_W - tw) / 2 - 8, 441, tw + 16, 23);
++
++        if (h_is_focus(ID_LINK))
++            h_focus_glow(l, 8, 2, 16, 3, 0.35);
++        h_text(l, t, 18, 400, HOME_TEXT_RGB, THEME_CENTRE);
++        theme_fill(hr(l.x + 8, l.y + 21, tw, 1), HOME_TEXT_RGB, 0.6);
++        if (h_is_focus(ID_LINK))
++            h_focus_ring(l, 8, 2);
++        h_item(l, ID_LINK);
++    } else {
++        h_text(hr(0, 441, H_W, 23), "Copy the details into a report on the project's page.", 18,
++               400, HOME_MUTED_RGB, THEME_CENTRE);
++    }
++    h_hints_choose_back(1, 0);
++}
++
++static void h_draw_message(void)
++{
++    int y = (H_AREA_H - (40 + 20 + 80 + 20 + H_BTN_H)) / 2;
++    HBtn b[1] = { { "Try again", NULL, HB_PRIMARY } };
++    int moved = g_rel_translocated;
++
++    h_default = ID_BTN;
++    h_background();
++    h_heading(y, moved ? "Move the app first" : "Something stopped the build");
++    y += 60;
++    h_line(y, g_rel_error, 18, HOME_TEXT2_RGB);
++    y += 80 + 20;
++    h_buttons(H_W / 2, y, b, 1, 1.0);
++    h_hints_choose_back(1, 0);
++}
++
++/* ---- 2k: building; 3l: refreshing after an update ---- */
++
++static void h_draw_building_body(int interactive)
++{
++    int x = 445, w = 471, y = 40, i, cur = h_step_of(g_build_stage);
++    double p = g_build_progress, el = (lhost_ticks() - g_build_started) / 1000.0;
++    char eta[64], pct[16];
++    int first = h_refreshing ? 2 : 0;
++
++    h_background();
++    h_backdrop_left();
++    if (h_refreshing) {
++        snprintf(eta, sizeof eta, "You're on version %s.", g_release_version);
++        h_text(hr(x, y, w, 23), eta, 18, 400, HOME_MUTED_RGB, THEME_LEFT);
++        y += 31;
++    }
++    theme_text_px(hr(x, y, w, 40), h_refreshing ? "Refreshing your game" : "Building your game",
++                  36, 700, HOME_TEXT_RGB, 1.0, THEME_LEFT, -1);
++    y += 40 + 20;
++    for (i = first; i < 4; i++) {
++        h_step(x, y, w, k_h_steps[i],
++               i < cur ? HST_DONE : i == cur ? HST_ACTIVE : HST_WAIT);
++        y += 49;
++    }
++    y += 22;
++    h_bar(hr(x, y, w, 12), p, 0);
++    y += 12 + 10;
++    if (h_forced)
++        el = 60;
++    h_eta(p, (p > 0.04 && el > 5) ? el * (1 - p) / p : 0, eta, sizeof eta);
++    h_text(hr(x, y, w - 60, 24), eta, 19, 400, HOME_TEXT_RGB, THEME_LEFT);
++    snprintf(pct, sizeof pct, "%d%%", (int)(p * 100));
++    h_text(hr(x + w - 80, y, 80, 24), pct, 19, 400, HOME_TEXT_RGB, THEME_RIGHT);
++    y += 24 + 23;
++    theme_text_px_wrapped(hr(x, y, H_W - 20 - x, 46), h_refreshing
++                          ? "Your saves and HD textures are kept."
++                          : "This happens once. It's built from your own copy, on this Mac.",
++                          18, 400, HOME_MUTED_RGB, 1.0, THEME_LEFT, 1.25);
++    if (!h_refreshing) {
++        int bw = h_button_w("Cancel", NULL);
++        h_button(hr(x, 542, bw, 47), "Cancel", NULL, HB_SECONDARY,
++                 ID_BTN, interactive ? 1.0 : 0.9);
++        if (interactive) {
++            HHint h[1] = { { HG_DOWN, "Cancel" } };
++            if (h_is_focus(ID_BTN)) {
++                HHint hh[2] = { { HG_A, "Cancel" }, { HG_B, "Back" } };
++                h_hint_bar(hh, 2, NULL);
++            } else {
++                h_hint_bar(h, 1, NULL);
++            }
++        }
++    } else {
++        h_hint_bar(NULL, 0, NULL);
++    }
++}
++
++static void h_draw_building(void)
++{
++    h_default = ID_NONE;
++    h_draw_building_body(1);
++}
++
++static void h_draw_stop(void)
++{
++    ThemeRect d;
++    HBtn b[2] = { { "Keep building", NULL, HB_PRIMARY }, { "Stop", NULL, HB_SECONDARY } };
++    int focus = h_focus;
++
++    h_focus = ID_NONE;                  /* nothing under the dialog is focused */
++    h_draw_building_body(0);
++    h_focus = focus;
++    h_nitems = 0;                       /* the build screen's Cancel is under the dialog */
++    h_default = ID_BTN;
++    h_dim();
++    d = h_dialog(219);
++    theme_text_px(hr(d.x, d.y + 36, d.w, 40), "Stop building?", 36, 700, HOME_TEXT_RGB, 1.0,
++                  THEME_CENTRE, -1);
++    h_text(hr(d.x, d.y + 91, d.w, 22), "You'd need to start the build again.", 18, 400,
++           HOME_MUTED_RGB, THEME_CENTRE);
++    h_buttons(d.x + d.w / 2, d.y + 137, b, 2, 1.0);
++    h_hints_choose_back(2, 0);
++}
++
++static void h_draw_failed(void)
++{
++    HBtn b[2] = { { "Try again", NULL, HB_PRIMARY }, { "Show the log", NULL, HB_SECONDARY } };
++    char line[96];
++    int step = h_build_stage_failed >= 0 ? h_build_stage_failed : 2;
++    double sw;
++
++    h_default = ID_BTN;
++    h_background();
++    h_heading(200, "The build didn't finish.");
++    h_text(hr(0, 259, H_W, 26), "Nothing is lost. Trying again usually works.", 21, 400,
++           HOME_TEXT_RGB, THEME_CENTRE);
++    /* The step it stopped on. What the builder said is in the log. */
++    snprintf(line, sizeof line, "Stopped while %s", k_h_steps_while[step]);
++    sw = h_text_w(line, 20, 400) + 66 + 14;
++    h_step((H_W - (int)sw) / 2, 306, (int)sw, line, HST_FAILED);
++    h_buttons(H_W / 2, 369, b, 2, 1.0);
++    h_hints_choose_back(1, 0);
++}
++
++/* ---- 2m to 2v: the HD pack ---- */
++
++static void h_compare(int y, int h)
++{
++    int w0 = 0, h0 = 0, w1 = 0, h1 = 0, i;
++    const uint32_t *a = launcher_art_image("hd-before", &w0, &h0);
++    const uint32_t *b = launcher_art_image("hd-after", &w1, &h1);
++    const char *names[2] = { "Original", "HD" };
++
++    for (i = 0; i < 2; i++) {
++        ThemeRect r = hr(H_W / 2 - 7 - 283 + i * (283 + 14), y, 283, h);
++        const uint32_t *px = i ? b : a;
++
++        theme_rrect(r, 14, HOME_SURFACE_RGB, 1.0);
++        if (px)
++            theme_cover(r, px, i ? w1 : w0, i ? h1 : h0, 1.0, 0.5, 0.5, 1.0, 3 + i);
++        theme_rrect_stroke(r, 14, 1.5, HOME_SURFACE_LINE_RGB, 1.0, 0);
++        h_text(hr(r.x + 12, r.y + r.h - 32, 120, 22), names[i], 15, 600, HOME_TEXT_RGB,
++               THEME_LEFT);
++    }
++}
++
++static void h_hd_amounts(char *line, size_t n)
++{
++    char a[32], b[32];
++
++    hd_size_text(g_hd_done, a, sizeof a);
++    hd_size_text(g_hd_total > 0 ? g_hd_total : 1.4e9, b, sizeof b);
++    snprintf(line, n, "%s of %s", a, b);
++}
++
++static void h_draw_get_hd(void)
++{
++    int y = 112;
++    HBtn b[2] = { { "Download HD", "recommended", HB_PRIMARY }, { "Play now", NULL, HB_RED } };
++    char size[32], line[200];
++
++    h_default = ID_BTN;
++    h_background();
++    h_text(hr(0, y, H_W, 23), "Your game is ready.", 18, 400, HOME_MUTED_RGB, THEME_CENTRE);
++    y = 150;
++    h_heading(y, "Want sharper textures?");
++    y = 206;
++    h_compare(y, 193);
++    y = 415;
++    hd_size_text(g_hd_total > 0 ? g_hd_total : 1.4e9, size, sizeof size);
++    snprintf(line, sizeof line, "Sharper textures across the whole game. %s. You can play while"
++             " it downloads.", size);
++    h_line(y, line, 21, HOME_TEXT_RGB);
++    y = 457;
++    h_buttons(H_W / 2, y, b, 2, 1.0);
++    h_hints_choose_back(0, 1);
++}
++
++static void h_draw_hd_downloading(void)
++{
++    HBtn b[2] = { { "Play now", NULL, HB_RED }, { "Cancel", NULL, HB_SECONDARY } };
++    char line[96], eta[64];
++    double f = g_hd_total > 0 ? g_hd_done / g_hd_total : 0;
++    int unpacking = !strcmp(g_hd_state, "unpacking");
++    int bx = (H_W - 574) / 2;
++
++    h_default = ID_BTN;
++    h_background();
++    h_heading(114, "Getting HD textures");
++    h_compare(169, 173);
++    h_bar(hr(bx, 358, 574, 12), unpacking ? 1.0 : f, 0);
++    h_hd_amounts(line, sizeof line);
++    if (unpacking)
++        snprintf(line, sizeof line, "Unpacking");
++    h_text(hr(bx, 376, 250, 24), line, 19, 400, HOME_TEXT_RGB, THEME_LEFT);
++    snprintf(eta, sizeof eta, "%d%%", (int)(f * 100));
++    h_text(hr(H_W / 2 - 40, 376, 80, 24), eta, 19, 400, HOME_TEXT_RGB, THEME_CENTRE);
++    h_eta(0, unpacking ? 0 : (double)g_hd_eta, eta, sizeof eta);
++    h_text(hr(bx + 574 - 250, 376, 250, 24), eta, 19, 400, HOME_TEXT_RGB, THEME_RIGHT);
++    h_buttons(H_W / 2, 416, b, unpacking ? 1 : 2, 1.0);
++    h_text(hr(0, 480, H_W, 23), "The download carries on while you play.", 18, 400,
++           HOME_MUTED_RGB, THEME_CENTRE);
++    h_hints_choose_back(0, 1);
++}
++
++static void h_draw_hd_problem(void)
++{
++    int space = h_screen() == HS_HD_SPACE;
++    int y = (H_AREA_H - (40 + 20 + 26 + 20 + H_BTN_H)) / 2;
++    HBtn b[2] = { { "Try again", NULL, HB_PRIMARY }, { "Play now", NULL, HB_RED } };
++    char size[32], line[200];
++
++    if (space)
++        b[0].label = "Check again";
++    h_default = ID_BTN;
++    h_background();
++    h_heading(y, space ? "Not enough space for HD" : "The HD download didn't finish.");
++    y += 60;
++    hd_size_text(g_hd_total > 0 ? g_hd_total : 1.4e9, size, sizeof size);
++    if (space)
++        snprintf(line, sizeof line, "HD textures need %s free.", size);
++    else
++        snprintf(line, sizeof line, "You can try again, or play now and get HD later.");
++    h_line(y, line, 21, HOME_TEXT_RGB);
++    y += 26 + 20;
++    h_buttons(H_W / 2, y, b, 2, 1.0);
++    h_hints_choose_back(0, 1);
++}
++
++static void h_draw_hd_ready(void)
++{
++    double age = h_forced ? 1.0 : (lhost_ticks() - h_ready_at) / 1000.0;
++    double s = age < 0.25 ? 0.8 + 0.2 * (age / 0.25) : 1.0;
++    int d = (int)(96 * s);
++    int y = (H_AREA_H - (96 + 24 + 40 + 12 + 23)) / 2;
++    ThemeRect c = hr((H_W - d) / 2, y + (96 - d) / 2, d, d);
++
++    h_default = ID_NONE;
++    h_background();
++    theme_rrect_shadow(c, d / 2.0, 0, 0, 40, 10, HOME_YELLOW_RGB, 0.40);
++    theme_rrect(c, d / 2.0, HOME_YELLOW_RGB, 1.0);
++    h_text(c, "\xe2\x9c\x93", 54 * s, 700, HOME_BG_TOP_RGB, THEME_CENTRE);
++    y += 96 + 24;
++    h_heading(y, "HD textures are ready");
++    y += 52;
++    h_text(hr(0, y, H_W, 23), "Taking you to the front screen\xe2\x80\xa6", 18, 400,
++           HOME_MUTED_RGB, THEME_CENTRE);
++    {
++        HHint h[1] = { { HG_A, "Continue" } };
++        h_hint_bar(h, 1, NULL);
++    }
++}
++
++/* ---- the settings: a header, rows, a help line ---- */
++
++static const char *const k_h_sections[] = { "Look", "Picture", "Effects", "Game", "Controls",
++                                            "About" };
++
++static int h_section_index(HomeView v)
++{
++    switch (v) {
++    case HV_LOOK: return 0;
++    case HV_PICTURE: return 1;
++    case HV_EFFECTS: return 2;
++    case HV_GAME: return 3;
++    case HV_CONTROLS: case HV_KEYS: return 4;
++    case HV_ABOUT: return 5;
++    default: return 0;
++    }
++}
++
++static const HomeView k_h_section_views[6] = {
++    HV_LOOK, HV_PICTURE, HV_EFFECTS, HV_GAME, HV_CONTROLS, HV_ABOUT
++};
++
++static void h_section_header(HomeView v)
++{
++    int i = h_section_index(v);
++    int cy = 34;
++    const char *lb = h_glyph(HG_LB), *rb = h_glyph(HG_RB);
++
++    if (v == HV_KEYS) {
++        h_text(hr(0, 0, H_W, 68), "Keyboard", 28, 700, HOME_TEXT_RGB, THEME_CENTRE);
++        h_text(hr(24, 0, 200, 68), "Controls", 15, 400, HOME_MUTED_RGB, THEME_LEFT);
++    } else {
++        h_text(hr(0, 0, H_W, 68), k_h_sections[i], 28, 700, HOME_TEXT_RGB, THEME_CENTRE);
++        if (i > 0) {
++            int x = 24;
++            if (lb)
++                x += h_pill(x, cy, lb, HOME_MUTED_RGB) + 8;
++            h_text(hr(x, 0, 200, 68), k_h_sections[i - 1], 15, 400, HOME_MUTED_RGB, THEME_LEFT);
++        }
++        if (i < 5) {
++            double tw = h_text_w(k_h_sections[i + 1], 15, 400);
++            int x = H_W - 24;
++            if (rb || lb) {
++                const char *g = rb ? rb : lb;
++                int pw = (int)(h_text_w(g, 12, 700) + 12.5);
++                if (pw < 24) pw = 24;
++                x -= pw;
++                h_pill(x, cy, g, HOME_MUTED_RGB);
++                x -= 8;
++            }
++            h_text(hr(x - (int)tw - 2, 0, (int)tw + 2, 68), k_h_sections[i + 1], 15, 400,
++                   HOME_MUTED_RGB, THEME_RIGHT);
++        }
++    }
++    theme_fill(hr(0, 67, H_W, 1), HOME_DIVIDER_RGB, 1.0);
++}
++
++/* The line along the bottom of a settings screen: what the focused thing
++ * does on the left (wrapped to two lines when it needs them), and a note on
++ * the right. From x, w wide, the text `pad` in from each end. */
++static void h_help_bar_at(int x, int w, int pad, const char *help, const char *right)
++{
++    const char *note = right ? right : "Changes apply the next time you press Play.";
++    double nw = h_text_w(note, 15, 400);
++    int hw = w - 2 * pad - (int)nw - 20;
++    int two = help && h_text_w(help, 17, 400) > hw;
++    int h = two ? 72 : 46, y = H_AREA_H - h;
++
++    theme_fill(hr(x, y, w, 1), HOME_DIVIDER_RGB, 1.0);
++    if (!help) {
++        h_text(hr(x + pad, y + 15, w - 2 * pad, 19), note, 15, 400, HOME_MUTED_RGB, THEME_LEFT);
++        return;
++    }
++    if (two)
++        theme_text_px_wrapped(hr(x + pad, y + 15, hw, 43), help, 17, 400, HOME_TEXT_RGB, 1.0,
++                              THEME_LEFT, 1.26);
++    else
++        h_text(hr(x + pad, y + 13, hw, 21), help, 17, 400, HOME_TEXT_RGB, THEME_LEFT);
++    h_text(hr(x + w - pad - (int)nw - 2, y + 15, (int)nw + 2, 19), note, 15, 400, HOME_MUTED_RGB,
++           THEME_RIGHT);
++}
++
++static void h_help_bar(const char *help, const char *right)
++{
++    h_help_bar_at(70, H_W - 140, 18, help, right);
++}
++
++static int h_row_muted;                 /* the next rows' names in the muted colour */
++
++/* One settings row: a name, and a value between ‹ and › on the right.
++ * `help` (or NULL) goes under the name; `value` NULL is a row with no
++ * value (Restore defaults); `disabled` writes the value as a reason. */
++static void h_row(ThemeRect r, int id, int row, const char *name, const char *help,
++                  const char *value, int arrows, int disabled)
++{
++    int focus = h_is_focus(id) && !disabled;
++    uint32_t namec = disabled ? HOME_DISABLED_RGB
++                   : h_row_muted && !focus ? HOME_MUTED_RGB : HOME_TEXT_RGB;
++    ThemeRect vr = hr(r.x + r.w - 18 - 330, r.y, 330, r.h);
++
++    if (focus) {
++        h_focus_glow(r, 10, 1, 24, 5, 0.35);
++        theme_rrect(r, 10, HOME_SURFACE_RGB, 1.0);
++    }
++    if (help) {
++        h_text(hr(r.x + 18, r.y + 8, r.w - 36 - 340, 23), name, 18, focus ? 600 : 400, namec,
++               THEME_LEFT);
++        h_text(hr(r.x + 18, r.y + 31, r.w - 36 - 340, 19), help, 15, 400,
++               disabled ? HOME_DISABLED_RGB : HOME_MUTED_RGB, THEME_LEFT);
++    } else {
++        h_text(hr(r.x + 18, r.y, r.w - 36 - 340, r.h), name, 18, focus ? 600 : 400, namec,
++               THEME_LEFT);
++    }
++    if (value) {
++        if (disabled) {
++            h_text(vr, value, 18, 400, HOME_DISABLED_RGB, THEME_CENTRE);
++        } else {
++            char v[160];
++
++            if (arrows)
++                snprintf(v, sizeof v, "\xe2\x80\xb9   %s   \xe2\x80\xba", value);
++            else
++                snprintf(v, sizeof v, "%s", value);
++            h_text(vr, v, 18, focus ? 600 : 400, HOME_TEXT_RGB, THEME_CENTRE);
++        }
++    }
++    if (focus)
++        h_focus_ring(r, 10, 1);
++    if (!disabled)
++        h_item_row(r, id, row);
++}
++
++/* Rows of a list that may scroll: which rows show, from h_row_top, in the
++ * height there is. Keeps the focused row in view. */
++static int h_rows_fit(int count, int pitch, int top, int bottom)
++{
++    int fit = (bottom - top) / pitch, f;
++
++    if (fit >= count) {
++        h_row_top = 0;
++        return count;
++    }
++    f = (h_focus < 0 ? h_default : h_focus) - ID_ROW;
++    if (f >= 0 && f < count) {
++        if (f < h_row_top) h_row_top = f;
++        if (f >= h_row_top + fit) h_row_top = f - fit + 1;
++    }
++    if (h_row_top > count - fit) h_row_top = count - fit;
++    if (h_row_top < 0) h_row_top = 0;
++    return fit;
++}
++
++static const char *h_focused_help;
++
++static void h_draw_picture(void)
++{
++    int i, y = 82, n = h_pic_count + 1;
++    char v[96], help[160];
++
++    h_default = ID_ROW;
++    h_focused_help = NULL;
++    h_background();
++    h_section_header(HV_PICTURE);
++    for (i = 0; i < n; i++) {
++        ThemeRect r = hr(70, y, H_W - 140, 42);
++        if (i < h_pic_count) {
++            h_pic_value(&h_pic[i], v, sizeof v);
++            h_row(r, ID_ROW + i, i, h_pic[i].label, NULL, v, 1, 0);
++            if (h_is_focus(ID_ROW + i)) {
++                if (h_pic[i].ival == &g_settings.resolution_scale) {
++                    snprintf(help, sizeof help, "How many pixels the game draws. Higher is"
++                             " sharper. %dx is %d \xc3\x97 %d.", g_settings.resolution_scale,
++                             640 * g_settings.resolution_scale, 480 * g_settings.resolution_scale);
++                    h_focused_help = help;
++                } else {
++                    h_focused_help = h_pic[i].help;
++                }
++            }
++        } else {
++            h_row(r, ID_ROW + i, i, "Restore defaults", NULL, NULL, 0, 0);
++            if (h_is_focus(ID_ROW + i))
++                h_focused_help = "Put this section back as it came.";
++        }
++        y += 44;
++    }
++    h_help_bar(h_focused_help, NULL);
++    {
++        HHint h[4] = { { HG_LR, "Change" }, { HG_LB, NULL }, { HG_RB, "Section" },
++                       { HG_B, "Back" } };
++        HHint hk[3] = { { HG_LR, "Change" }, { HG_LB, "Section" }, { HG_B, "Back" } };
++        if (g_pad_seen) {
++            HHint h5[5] = { { HG_LR, "Change" }, { HG_LB, NULL }, { HG_RB, "Section" },
++                            { HG_B, "Back" }, { HG_START, "Play" } };
++            h_hint_bar(h5, 5, NULL);
++        } else {
++            h_hint_bar(hk, 3, NULL);
++        }
++        (void)h;
++    }
++}
++
++static void h_settings_hints(int change)
++{
++    if (g_pad_seen) {
++        HHint h[5] = { { HG_LR, "Change" }, { HG_LB, NULL }, { HG_RB, "Section" },
++                       { HG_B, "Back" }, { HG_START, "Play" } };
++        if (!change) { h[0].g = HG_A; h[0].label = "Choose"; }
++        h_hint_bar(h, 5, NULL);
++    } else {
++        HHint h[3] = { { HG_LR, "Change" }, { HG_LB, "Section" }, { HG_B, "Back" } };
++        if (!change) { h[0].g = HG_A; h[0].label = "Choose"; }
++        h_hint_bar(h, 3, NULL);
++    }
++}
++
++static void h_draw_title_rows(HomeView v)
++{
++    const HTitleRow *t = v == HV_EFFECTS ? k_h_effects : k_h_game;
++    int i = 0, y = 82, n;
++    char val[96];
++
++    h_default = ID_ROW;
++    h_background();
++    h_section_header(v);
++    for (n = 0; t[n].key; n++) {
++        int gi = h_game_row(t[n].key);
++        ThemeRect r = hr(70, y, H_W - 140, 58);
++
++        if (gi < 0)
++            continue;
++        if (!strcmp(t[n].key, "hd_textures") && h_hd_offer()) {
++            char size[32];
++            hd_size_text(g_hd_total > 0 ? g_hd_total : 1.4e9, size, sizeof size);
++            snprintf(val, sizeof val, "Get HD \xc2\xb7 %s", size);
++            h_row(r, ID_ROW + i, gi, t[n].label, t[n].help, val, 0, 0);
++        } else {
++            h_title_value(gi, val, sizeof val);
++            h_row(r, ID_ROW + i, gi, t[n].label, t[n].help, val, 1, 0);
++        }
++        y += 60;
++        i++;
++    }
++    /* Restore defaults sits apart, at the foot of the list. */
++    (void)y;
++    h_row_muted = 1;
++    h_row(hr(70, 514, H_W - 140, 46), ID_ROW + i, -2, "Restore defaults", NULL, NULL, 0, 0);
++    h_row_muted = 0;
++    h_help_bar(NULL, NULL);
++    h_settings_hints(1);
++}
++
++/* The Look hub: the presets, and the rows into each section. */
++static void h_draw_look(void)
++{
++    int p = h_preset_now(), i, y = 22;
++    double tw;
++    char sum[160];
++    const char *help = NULL;
++
++    h_default = p == HP_CUSTOM ? ID_PRESET + 1 : ID_PRESET + p;
++    h_background();
++    theme_text_px(hr(40, y, 300, 37), "Look", 34, 700, HOME_TEXT_RGB, 1.0, THEME_LEFT, -1);
++    if (p == HP_CUSTOM) {
++        tw = h_text_w("Look", 34, 700);
++        {
++            ThemeRect pill = hr(40 + (int)tw + 14, y + 11, (int)h_text_w("Custom", 17, 400) + 26, 27);
++            theme_rrect_stroke(pill, 14, 1, HOME_DIVIDER_RGB, 1.0, 0);
++            h_text(pill, "Custom", 17, 400, HOME_TEXT_RGB, THEME_CENTRE);
++        }
++    }
++    y += 42 + 14;
++    for (i = 0; i < HP_COUNT; i++) {
++        int cw = (H_W - 80 - 32) / 3;
++        ThemeRect c = hr(40 + i * (cw + 16), 76, cw, 95), th = hr(c.x + 12, c.y + 12, 96, 72);
++        int id = ID_PRESET + i, w = 0, h = 0;
++        const uint32_t *px = launcher_art_image(k_h_presets[i].thumb, &w, &h);
++        char name[64];
++
++        if (h_is_focus(id)) {
++            h_focus_glow(c, 14, 3, 24, 5, 0.35);
++            help = k_h_presets[i].sentence;
++        }
++        h_box(c, 1.0);
++        theme_rrect(th, 8, HOME_WELL_RGB, 1.0);
++        if (px)
++            theme_cover(th, px, w, h, 1.0, 0.5, 0.5, 1.0, 5 + i);
++        snprintf(name, sizeof name, "%s", k_h_presets[i].name);
++        h_text(hr(th.x + th.w + 12, c.y + 25, c.w - 130, 28), name, 22, 400, HOME_TEXT_RGB,
++               THEME_LEFT);
++        h_text(hr(th.x + th.w + 12, c.y + 52, c.w - 130, 19), k_h_presets[i].line, 15, 400,
++               HOME_MUTED_RGB, THEME_LEFT);
++        if (h_is_focus(id))
++            h_focus_ring(c, 14, 3);
++        h_item(c, id);
++    }
++    y = 197;
++    theme_text_px(hr(40, y, 300, 31), "Fine-tune", 28, 700, HOME_TEXT_RGB, 1.0, THEME_LEFT, 0);
++    y = 236;
++    for (i = 0; i < 5; i++) {
++        static const char *const names[5] = { "Picture", "Effects", "Game", "Controls", "About" };
++        ThemeRect r = hr(40, y, H_W - 80, 46);   /* text in from 58, as the rows below */
++        int id = ID_ROW + i, focus = h_is_focus(id);
++
++        sum[0] = '\0';
++        if (i == 0)
++            snprintf(sum, sizeof sum, "%dx%s%s", g_settings.resolution_scale,
++                     g_widescreen ? " \xc2\xb7 Widescreen" : "",
++                     g_settings.fullscreen ? " \xc2\xb7 Full screen" : "");
++        else if (i == 1) {
++            int on = 0, all = 0;
++            const HTitleRow *t;
++            for (t = k_h_effects; t->key; t++)
++                if (h_game_row(t->key) >= 0) { all++; on += h_game_on(t->key); }
++            snprintf(sum, sizeof sum, "%d of %d on", on, all);
++        } else if (i == 2)
++            snprintf(sum, sizeof sum, "HD textures %s%s", h_game_on("hd_textures") ? "on" : "off",
++                     h_game_on("skip_movies") ? " \xc2\xb7 Skip company logos" : "");
++        else if (i == 3)
++            h_pad_name(sum, sizeof sum);
++        else
++            snprintf(sum, sizeof sum, "Version %s",
++                     g_release_version[0] ? g_release_version : "dev");
++        if (focus) {
++            h_focus_glow(r, 10, 1, 24, 5, 0.35);
++            theme_rrect(r, 10, HOME_SURFACE_RGB, 1.0);
++            help = "Open the section.";
++        }
++        h_text(hr(r.x + 18, r.y, 160, r.h), names[i], 18, focus ? 600 : 400, HOME_TEXT_RGB,
++               THEME_LEFT);
++        h_text(hr(r.x + 18 + 160, r.y, r.w - 240, r.h), sum, 15, 400, HOME_MUTED_RGB, THEME_LEFT);
++        h_text(hr(r.x + r.w - 40, r.y, 22, r.h), "\xe2\x80\xba", 18, 400, HOME_TEXT_RGB,
++               THEME_RIGHT);
++        if (focus)
++            h_focus_ring(r, 10, 1);
++        h_item(r, id);
++        y += 46;
++    }
++    h_help_bar_at(40, H_W - 80, 0, help, NULL);
++    if (g_pad_seen) {
++        HHint h[3] = { { HG_A, "Choose" }, { HG_B, "Back" }, { HG_START, "Play" } };
++        h_hint_bar(h, 3, NULL);
++    } else {
++        HHint h[2] = { { HG_A, "Choose" }, { HG_B, "Back" } };
++        h_hint_bar(h, 2, NULL);
++    }
++}
++
++/* ---- Controls and the keyboard ---- */
++
++/* The keyboard screen's rows after the controls: mouse look, sensitivity,
++ * Restore defaults. */
++#define H_KEY_EXTRA 3
++
++/* A row of the Controls and Keyboard lists: the name, and on the right the
++ * button as a pill (a short name), a stick or a mouse in words, or a value
++ * between arrows. */
++static void h_bind_row(ThemeRect r, int id, int row, const char *name, const char *value,
++                       int arrows)
++{
++    int focus = h_is_focus(id);
++    int right = r.x + r.w - 18;
++
++    if (focus) {
++        h_focus_glow(r, 10, 1, 24, 5, 0.35);
++        theme_rrect(r, 10, HOME_SURFACE_RGB, 1.0);
++    }
++    h_text(hr(r.x + 18, r.y, r.w - 160, r.h), name, 18, focus ? 600 : 400,
++           h_row_muted && !focus ? HOME_MUTED_RGB : HOME_TEXT_RGB, THEME_LEFT);
++    if (value && arrows) {
++        char v[96];
++        snprintf(v, sizeof v, "\xe2\x80\xb9   %s   \xe2\x80\xba", value);
++        h_text(hr(right - 200, r.y, 200, r.h), v, 18, 400, HOME_TEXT_RGB, THEME_RIGHT);
++    } else if (value && strlen(value) <= 7 && !strchr(value, ' ')) {
++        int w = (int)(h_text_w(value, 12, 700) + 12.5);
++        if (w < 24) w = 24;
++        h_pill(right - w, r.y + r.h / 2, value, HOME_TEXT_RGB);
++    } else if (value) {
++        h_text(hr(right - 240, r.y, 240, r.h), value, 15, 400, HOME_MUTED_RGB, THEME_RIGHT);
++    }
++    if (focus)
++        h_focus_ring(r, 10, 1);
++    h_item_row(r, id, row);
++}
++
++/* A pad's shoulder and trigger buttons as the pad writes them. */
++static const char *h_short_source(const char *label)
++{
++    static const char *const names[4][3] = {
++        { "Left shoulder", "LB", "L1" }, { "Right shoulder", "RB", "R1" },
++        { "Left trigger", "LT", "L2" },  { "Right trigger", "RT", "R2" },
++    };
++    int i;
++
++    for (i = 0; i < 4; i++)
++        if (!strcmp(label, names[i][0]))
++            return names[i][h_playstation() ? 2 : 1];
++    return label;
++}
++
++static void h_draw_controls(int keys)
++{
++    int count = BIND_CONTROLS + (keys ? H_KEY_EXTRA : 1);
++    int top = 86, bottom = H_AREA_H - 46 - 10, pitch = 42;
++    int left = keys ? 524 : 464, i, fit;
++    char v[96], help[160];
++    const BindPort *bp = &g_bind.port[0];
++    ThemeRect card = hr(40, top, keys ? 460 : 400, keys ? 233 : 303);
++    int w = 0, h = 0;
++    const uint32_t *pic = launcher_art_image(keys ? "keyboard" : "controller", &w, &h);
++
++    h_default = ID_ROW;
++    h_focused_help = NULL;
++    h_background();
++    h_section_header(keys ? HV_KEYS : HV_CONTROLS);
++
++    /* The picture of the pad or the keyboard, each control labelled. */
++    h_box(card, 1.0);
++    if (pic)
++        theme_picture_ex(h_grow(card, -12), pic, w, h, THEME_CENTRE, 1.0, 6, NULL);
++    else
++        theme_text_px_wrapped(hr(card.x + 30, card.y + card.h / 2 - 33, card.w - 60, 70),
++                              keys ? "Choose a control, then press the key you want it to be."
++                                   : "Choose a control, then press the button you want it to"
++                                     " be. Any controller works: Xbox, PlayStation or Switch Pro.",
++                              15, 400, HOME_MUTED_RGB, 1.0, THEME_CENTRE, 1.3);
++    if (!keys) {
++        char name[96], line[128];
++        int bw = h_button_w("Keyboard layout", NULL);
++
++        h_pad_name(name, sizeof name);
++        if (g_pad_seen)
++            snprintf(line, sizeof line, "%s, connected", name);
++        else
++            snprintf(line, sizeof line, "No controller connected");
++        h_text(hr(40, 402, 400, 20), line, 17, 400, HOME_MUTED_RGB, THEME_LEFT);
++        h_button(hr(40, 434, bw, 48), "Keyboard layout", NULL, HB_SECONDARY, ID_BTN, 1.0);
++    }
++
++    fit = h_rows_fit(count, pitch, top, bottom);
++    for (i = h_row_top; i < h_row_top + fit && i < count; i++) {
++        ThemeRect r = hr(left, top + (i - h_row_top) * pitch, H_W - 40 - left, 42);
++        int id = ID_ROW + i;
++
++        if (i < BIND_CONTROLS) {
++            const char *src = keys ? bp->key_src[i] : bp->pad_src[i];
++            snprintf(v, sizeof v, "%s", src[0] ? h_short_source(bind_source_label(src))
++                                               : "\xe2\x80\x94");
++            h_bind_row(r, id, i, bind_control_labels[i], v, 0);
++            if (h_is_focus(id)) {
++                snprintf(help, sizeof help, keys ? "Press %s to change the key for %s."
++                                                 : "Press %s to change the button for %s.",
++                         h_glyph(HG_A) ? h_glyph(HG_A) : "Return", bind_control_labels[i]);
++                h_focused_help = help;
++            }
++        } else if (keys && i == BIND_CONTROLS) {
++            h_bind_row(r, id, i, "Mouse look", g_settings.mouse_look ? "On" : "Off", 1);
++            if (h_is_focus(id))
++                h_focused_help = "The mouse moves the camera, as the right stick does.";
++        } else if (keys && i == BIND_CONTROLS + 1) {
++            snprintf(v, sizeof v, "%d", g_settings.mouse_sensitivity);
++            h_bind_row(r, id, i, "Mouse sensitivity", v, 1);
++            if (h_is_focus(id))
++                h_focused_help = "How far the camera turns for a move of the mouse.";
++        } else {
++            h_row_muted = 1;
++            h_bind_row(r, id, i, "Restore defaults", NULL, 0);
++            h_row_muted = 0;
++            if (h_is_focus(id))
++                h_focused_help = "Put this section back as it came.";
++        }
++    }
++    h_help_bar_at(40, H_W - 80, 0, h_focused_help, NULL);
++    if (g_pad_seen) {
++        HHint hh[5] = { { HG_A, "Change button" }, { HG_LB, NULL }, { HG_RB, "Section" },
++                        { HG_B, "Back" }, { HG_START, "Play" } };
++        h_hint_bar(hh, 5, NULL);
++    } else {
++        h_settings_hints(0);
++    }
++}
++
++/* ---- About ---- */
++
++static int h_about_rows(const char **names, const char **values, int *kinds)
++{
++    /* kinds: 0 a row that does something (›), 1 information only. */
++    static char ver[128];
++    int n = 0;
++
++    snprintf(ver, sizeof ver, "Version %s", g_release_version[0] ? g_release_version : "dev");
++    names[n] = ver; values[n] = NULL; kinds[n++] = 1;
++    names[n] = "Your saves"; values[n] = "Show in Finder"; kinds[n++] = 0;
++    if (g_release) {
++        names[n] = "Show the last session's log"; values[n] = NULL; kinds[n++] = 0;
++        names[n] = "Build the game again"; values[n] = NULL; kinds[n++] = 0;
++        names[n] = "Use a different disc"; values[n] = NULL; kinds[n++] = 0;
++    }
++    return n;
++}
++
++static void h_draw_about(void)
++{
++    const char *names[8], *values[8];
++    int kinds[8], n = h_about_rows(names, values, kinds), i, y = 82;
++
++    h_default = ID_ROW + 1;
++    h_background();
++    h_section_header(HV_ABOUT);
++    for (i = 0; i < n; i++) {
++        ThemeRect r = hr(70, y, H_W - 140, 42);
++        int id = ID_ROW + i;
++
++        if (kinds[i] == 1) {
++            h_text(hr(r.x + 18, r.y, 300, r.h), names[i], 18, 600, HOME_TEXT_RGB, THEME_LEFT);
++        } else {
++            h_row(r, id, i, names[i], NULL, values[i], 0, 0);
++            if (!values[i])
++                h_text(hr(r.x + r.w - 40, r.y, 22, r.h), "\xe2\x80\xba", 18, 400,
++                       HOME_TEXT_RGB, THEME_RIGHT);
++        }
++        y += 44;
++    }
++    h_help_bar("Made by " HOME_STUDIO,
++               "Unofficial fan project, not affiliated with the game's owners.");
++    h_settings_hints(0);
++}
++
++static void h_about_activate(int i)
++{
++    const char *names[8], *values[8];
++    int kinds[8], n = h_about_rows(names, values, kinds);
++    char path[LAUNCHER_PATH + 32];
++
++    if (i < 0 || i >= n || kinds[i])
++        return;
++    if (!strcmp(names[i], "Your saves")) {
++        if (g_release)
++            snprintf(path, sizeof path, "%s", g_user_dir);
++        else if (!recomp_config_user_dir(path, sizeof path))
++            return;
++        lhost_open_folder(path);
++    } else if (!strcmp(names[i], "Show the last session's log")) {
++        /* The game's own log beside it, else the build's. */
++        FILE *f;
++        snprintf(path, sizeof path, "%s.log", g_release_exe);
++        f = g_release_exe[0] ? fopen(path, "rb") : NULL;
++        if (f) {
++            fclose(f);
++            lhost_open_folder(path);
++        } else {
++            h_open_log();
++        }
++    } else if (!strcmp(names[i], "Build the game again")) {
++        if (g_source[0]) {
++            g_rel_moved = 0;
++            release_start_build();
++        } else {
++            h_pick_disc(0);
++        }
++    } else if (!strcmp(names[i], "Use a different disc")) {
++        h_pick_disc(0);
++    }
++}
++
++/* ---- 3f: waiting for the new button ---- */
++
++static void h_draw_capture(void)
++{
++    ThemeRect d;
++    int k = capture_control();
++    char line[128];
++    const BindPort *bp = &g_bind.port[0];
++    int keys = g_bind_col == 1;
++
++    if (keys) h_draw_controls(1); else h_draw_controls(0);
++    h_nitems = 0;
++    h_default = ID_NONE;
++    h_dim();
++    d = h_dialog(186);
++    snprintf(line, sizeof line, keys ? "Press a key for %s\xe2\x80\xa6"
++                                     : "Press a button for %s\xe2\x80\xa6",
++             k >= 0 ? bind_control_labels[k] : "it");
++    theme_text_px(hr(d.x, d.y + 36, d.w, 44), line, 40, 700, HOME_TEXT_RGB, 1.0, THEME_CENTRE, -1);
++    snprintf(line, sizeof line, "Now: %s",
++             k >= 0 ? bind_source_label(keys ? bp->key_src[k] : bp->pad_src[k]) : "");
++    h_text(hr(d.x, d.y + 92, d.w, 25), line, 21, 400, HOME_TEXT_RGB, THEME_CENTRE);
++    h_text(hr(d.x, d.y + 129, d.w, 22), keys || !g_pad_seen ? "Esc to cancel" : "B to cancel",
++           18, 400, HOME_MUTED_RGB, THEME_CENTRE);
++    {
++        HHint h[1] = { { HG_B, "Cancel" } };
++        h_hint_bar(h, 1, NULL);
++    }
++}
++
++/* ------------------------------------------------------------- the frame */
++
++static void home_draw(void)
++{
++    HomeScreen s = h_screen();
++
++    h_nitems = 0;
++    if ((int)s != h_screen_last) {
++        if (h_screen_last != 0 || h_focus <= 0)
++            h_focus = -1;
++        h_screen_last = s;
++    }
++    switch (s) {
++    case HS_FRONT:          h_draw_front(); break;
++    case HS_WELCOME:        h_draw_welcome(); break;
++    case HS_CHECKING:       h_draw_checking(); break;
++    case HS_DISC_WRONG:     h_draw_disc_wrong(); break;
++    case HS_DISC_UNTESTED:  h_draw_disc_untested(); break;
++    case HS_MESSAGE:        h_draw_message(); break;
++    case HS_BUILDING:       h_draw_building(); break;
++    case HS_STOP:           h_draw_stop(); break;
++    case HS_FAILED:         h_draw_failed(); break;
++    case HS_GET_HD:         h_draw_get_hd(); break;
++    case HS_HD_DOWNLOADING: h_draw_hd_downloading(); break;
++    case HS_HD_SPACE:
++    case HS_HD_FAILED:      h_draw_hd_problem(); break;
++    case HS_HD_READY:       h_draw_hd_ready(); break;
++    case HS_LOOK:           h_draw_look(); break;
++    case HS_PICTURE:        h_draw_picture(); break;
++    case HS_EFFECTS:        h_draw_title_rows(HV_EFFECTS); break;
++    case HS_GAME:           h_draw_title_rows(HV_GAME); break;
++    case HS_CONTROLS:       h_draw_controls(0); break;
++    case HS_KEYS:           h_draw_controls(1); break;
++    case HS_ABOUT:          h_draw_about(); break;
++    case HS_CAPTURE:        h_draw_capture(); break;
++    }
++    h_toast_draw();
++
++    /* The focus has to be on something that is there. */
++    if (h_focus > 0) {
++        int i, found = 0;
++        for (i = 0; i < h_nitems; i++)
++            if (h_items[i].id == h_focus)
++                found = 1;
++        if (!found)
++            h_focus = -1;
++    }
++    memcpy(h_items_now, h_items, sizeof h_items);
++    h_nitems_now = h_nitems;
++}
++
++/* ------------------------------------------------------------- input */
++
++static const HItem *h_find(int id)
++{
++    int i;
++    for (i = 0; i < h_nitems_now; i++)
++        if (h_items_now[i].id == id)
++            return &h_items_now[i];
++    return NULL;
++}
++
++/* The nearest item in a direction: along it first, then across it twice
++ * as hard, so a column is walked down rather than jumped across. */
++static int h_move(int dx, int dy)
++{
++    int cur = h_focus < 0 ? h_default : h_focus;
++    const HItem *f = h_find(cur);
++    double fx, fy, best = 1e9;
++    int i, pick = 0;
++
++    if (!f) {
++        if (dy > 0 || dx > 0) {
++            /* Nothing focused (the build): the first thing below. */
++            for (i = 0; i < h_nitems_now; i++)
++                if (!pick || h_items_now[i].r.y < h_find(pick)->r.y)
++                    pick = h_items_now[i].id;
++        }
++        return pick;
++    }
++    fx = f->r.x + f->r.w / 2.0;
++    fy = f->r.y + f->r.h / 2.0;
++    for (i = 0; i < h_nitems_now; i++) {
++        const HItem *c = &h_items_now[i];
++        double cx = c->r.x + c->r.w / 2.0, cy = c->r.y + c->r.h / 2.0;
++        double along = dx ? (cx - fx) * dx : (cy - fy) * dy;
++        double across = dx ? fabs(cy - fy) : fabs(cx - fx);
++        double score;
++
++        if (c->id == cur || along <= 1)
++            continue;
++        /* Rows side by side across the screen are not "below". */
++        if (dy && (c->r.y + c->r.h <= f->r.y + 2 ? dy > 0 : 0))
++            continue;
++        score = along + 2 * across;
++        if (score < best) {
++            best = score;
++            pick = c->id;
++        }
++    }
++    return pick;
++}
++
++static void h_go_back(void)
++{
++    if (h_view == HV_KEYS)
++        h_open_view(HV_CONTROLS, h_back, ID_BTN);
++    else if (h_view != HV_FRONT && h_back == HV_LOOK && h_view != HV_LOOK)
++        h_open_view(HV_LOOK, HV_FRONT, ID_ROW + h_section_index(h_view) - 1);
++    else if (h_view != HV_FRONT) {
++        int from = h_view;
++        h_open_view(HV_FRONT, HV_FRONT,
++                    from == HV_LOOK ? ID_TILE + 0 : from == HV_CONTROLS ? ID_TILE + 2
++                    : from == HV_GAME ? ID_TILE + 1 : ID_TILE + 3);
++    }
++}
++
++/* A value row moved left or right (or chosen: forward). */
++static void h_row_change(HomeScreen s, int row, int d)
++{
++    if (s == HS_PICTURE && row >= 0 && row < h_pic_count) {
++        h_pic_move(&h_pic[row], d);
++        h_save();
++    } else if ((s == HS_EFFECTS || s == HS_GAME) && row >= 0) {
++#ifdef LAUNCHER_TITLE_ROWS
++        if (!strcmp(recomp_title_rows[row].key, "hd_textures") && h_hd_offer()) {
++            h_hd_tile();
++            return;
++        }
++        row_move(&g_game_rows[row], d);
++        h_save();
++#endif
++    } else if (s == HS_KEYS && row == BIND_CONTROLS) {
++        g_settings.mouse_look = !g_settings.mouse_look;
++        h_save();
++    } else if (s == HS_KEYS && row == BIND_CONTROLS + 1) {
++        g_settings.mouse_sensitivity += d;
++        if (g_settings.mouse_sensitivity < RECOMP_MOUSE_SENSITIVITY_MIN)
++            g_settings.mouse_sensitivity = RECOMP_MOUSE_SENSITIVITY_MIN;
++        if (g_settings.mouse_sensitivity > RECOMP_MOUSE_SENSITIVITY_MAX)
++            g_settings.mouse_sensitivity = RECOMP_MOUSE_SENSITIVITY_MAX;
++        h_save();
++    }
++}
++
++static void h_capture_start(int control, int keys)
++{
++    g_bind_port = 0;
++    g_bind_top = 0;
++    g_sel = BIND_HEAD_ROWS + control;   /* capture_control reads it */
++    g_bind_col = keys ? 1 : 0;
++    g_capturing = 1;
++    g_capture_armed = 0;
++}
++
++static void h_activate(HomeScreen s, int id)
++{
++    const HItem *it = h_find(id);
++    int row = it ? it->row : -1;
++
++    switch (s) {
++    case HS_FRONT:
++        if (id == ID_PLAY) h_play();
++        else if (id == ID_QUIT) lhost_close();
++        else if (id == ID_BANNER) h_pick_disc(0);
++        else if (id == ID_TILE + 0) h_open_view(HV_LOOK, HV_FRONT, -1);
++        else if (id == ID_TILE + 1) h_hd_tile();
++        else if (id == ID_TILE + 2) h_open_view(HV_CONTROLS, HV_FRONT, -1);
++        else if (id == ID_TILE + 3) h_open_view(HV_LOOK, HV_FRONT, ID_ROW);
++        break;
++    case HS_WELCOME:
++        if (id == ID_BTN) h_pick_disc(0);
++        else if (id == ID_BTN + 1) h_pick_disc(1);
++        break;
++    case HS_DISC_WRONG:
++    case HS_DISC_UNTESTED:
++        if (id == ID_BTN) h_pick_disc(0);
++        else if (id == ID_BTN + 1) h_copy_details();
++        else if (id == ID_LINK) lhost_open_folder(HOME_REPORT_URL);
++        break;
++    case HS_MESSAGE:
++        if (id == ID_BTN) {
++            g_rel_error[0] = '\0';
++            if (g_source[0])
++                release_start_build();
++        }
++        break;
++    case HS_BUILDING:
++        if (id == ID_BTN) h_stop_dialog = 1;
++        break;
++    case HS_STOP:
++        if (id == ID_BTN) h_stop_dialog = 0;
++        else if (id == ID_BTN + 1) h_cancel_build();
++        break;
++    case HS_FAILED:
++        if (id == ID_BTN) { h_build_failed = 0; release_start_build(); }
++        else if (id == ID_BTN + 1) h_open_log();
++        break;
++    case HS_GET_HD:
++        if (id == ID_BTN) h_hd_download();
++        else if (id == ID_BTN + 1) h_hd_play_now();
++        break;
++    case HS_HD_DOWNLOADING:
++        if (id == ID_BTN) h_hd_play_now();
++        else if (id == ID_BTN + 1) h_hd_cancel();
++        break;
++    case HS_HD_SPACE:
++    case HS_HD_FAILED:
++        if (id == ID_BTN) h_hd_download();
++        else if (id == ID_BTN + 1) h_hd_play_now();
++        break;
++    case HS_HD_READY:
++        h_ready_at = 0;
++        g_rel = REL_READY;
++        h_open_view(HV_FRONT, HV_FRONT, -1);
++        break;
++    case HS_LOOK:
++        if (id >= ID_PRESET && id < ID_PRESET + HP_COUNT)
++            h_preset_apply(id - ID_PRESET);
++        else if (id >= ID_ROW && id < ID_ROW + 5)
++            h_open_view(k_h_section_views[id - ID_ROW + 1], HV_LOOK, -1);
++        break;
++    case HS_PICTURE:
++        if (row == h_pic_count) h_restore(HV_PICTURE);
++        else h_row_change(s, row, 1);
++        break;
++    case HS_EFFECTS:
++    case HS_GAME:
++        if (row == -2) h_restore(s == HS_EFFECTS ? HV_EFFECTS : HV_GAME);
++        else h_row_change(s, row, 1);
++        break;
++    case HS_CONTROLS:
++    case HS_KEYS:
++        if (id == ID_BTN) { h_open_view(HV_KEYS, h_back, -1); break; }
++        if (row >= 0 && row < BIND_CONTROLS)
++            h_capture_start(row, s == HS_KEYS);
++        else if (s == HS_CONTROLS && row == BIND_CONTROLS)
++            h_restore(HV_CONTROLS);
++        else if (s == HS_KEYS && row == BIND_CONTROLS + 2)
++            h_restore(HV_KEYS);
++        else
++            h_row_change(s, row, 1);
++        break;
++    case HS_ABOUT:
++        h_about_activate(row);
++        break;
++    default:
++        break;
++    }
++}
++
++static int h_is_settings(HomeScreen s)
++{
++    return s == HS_LOOK || s == HS_PICTURE || s == HS_EFFECTS || s == HS_GAME ||
++           s == HS_CONTROLS || s == HS_KEYS || s == HS_ABOUT;
++}
++
++/* A row whose left and right change it, rather than moving the focus. */
++static int h_value_row(HomeScreen s, const HItem *it)
++{
++    if (!it || it->row < 0)
++        return 0;
++    if (s == HS_PICTURE) return it->row < h_pic_count;
++    if (s == HS_EFFECTS || s == HS_GAME) return 1;
++    if (s == HS_KEYS) return it->row == BIND_CONTROLS || it->row == BIND_CONTROLS + 1;
++    return 0;
++}
++
++static void home_nav(int dx, int dy, int accept, int cancel, int tab, int start)
++{
++    HomeScreen s = h_screen();
++    int cur = h_focus < 0 ? h_default : h_focus;
++
++    if (h_forced)
++        return;
++    if (s == HS_CAPTURE)
++        return;                         /* home_tick: the press is the answer */
++    if (start && h_built() && !h_disc_moved() &&
++        s != HS_BUILDING && s != HS_STOP && s != HS_CHECKING) {
++        if (s == HS_GET_HD || s == HS_HD_DOWNLOADING || s == HS_HD_SPACE || s == HS_HD_FAILED)
++            h_hd_play_now();
++        else
++            h_play();
++        return;
++    }
++    if (tab && h_is_settings(s)) {
++        int i = h_section_index(h_view) + tab;
++        if (i >= 0 && i < 6)
++            h_open_view(k_h_section_views[i], h_back == HV_FRONT && h_view != HV_LOOK
++                        ? HV_FRONT : HV_LOOK, -1);
++        return;
++    }
++    if (cancel) {
++        if (s == HS_STOP) h_stop_dialog = 0;
++        else if (s == HS_BUILDING && h_is_focus(ID_BTN)) h_focus = ID_NONE;
++        else if (s == HS_CHECKING) h_cancel_build();
++        else if (s == HS_DISC_WRONG || s == HS_DISC_UNTESTED || s == HS_MESSAGE ||
++                 s == HS_FAILED) {
++            g_rel_error[0] = '\0';
++            g_rel_unsupported = 0;
++            h_build_failed = 0;
++        } else if (s == HS_HD_READY) h_activate(s, 0);
++        else if (h_is_settings(s)) h_go_back();
++        /* The front screen and Welcome: B never quits. */
++        return;
++    }
++    if (accept) {
++        if (cur || s == HS_HD_READY)
++            h_activate(s, cur);
++        return;
++    }
++    if (dx && h_value_row(s, h_find(cur))) {
++        h_row_change(s, h_find(cur)->row, dx);
++        return;
++    }
++    if (dx || dy) {
++        int to = h_move(dx, dy);
++        if (to)
++            h_focus = to;
++    }
++}
++
++static void home_key(int key, int shift)
++{
++    switch (key) {
++    case LKEY_UP:     home_nav(0, -1, 0, 0, 0, 0); break;
++    case LKEY_DOWN:   home_nav(0,  1, 0, 0, 0, 0); break;
++    case LKEY_LEFT:   home_nav(-1, 0, 0, 0, 0, 0); break;
++    case LKEY_RIGHT:  home_nav(1,  0, 0, 0, 0, 0); break;
++    case LKEY_RETURN:
++    case LKEY_SPACE:  home_nav(0, 0, 1, 0, 0, 0); break;
++    case LKEY_ESCAPE: home_nav(0, 0, 0, 1, 0, 0); break;
++    case LKEY_TAB:    home_nav(0, 0, 0, 0, shift ? -1 : 1, 0); break;
++    default: break;
++    }
++}
++
++static void home_char(unsigned ch)
++{
++    char paste[LAUNCHER_PATH];
++
++    /* A path pasted on Welcome is a disc chosen. */
++    if (ch == 22 && h_screen() == HS_WELCOME && lhost_paste(paste, sizeof paste) && paste[0]) {
++        snprintf(g_source, sizeof g_source, "%s", paste);
++        release_start_build();
++    }
++}
++
++static void home_hover(int mx, int my)
++{
++    int i;
++
++    if (mx == h_mouse_x && my == h_mouse_y)
++        return;
++    h_mouse_x = mx; h_mouse_y = my;
++    if (h_forced || g_capturing)
++        return;
++    for (i = 0; i < h_nitems_now; i++)
++        if (h_in(h_items_now[i].r, mx, my)) {
++            h_focus = h_items_now[i].id;
++            return;
++        }
++}
++
++static void home_click(int mx, int my)
++{
++    HomeScreen s = h_screen();
++    int i;
++
++    if (h_forced)
++        return;
++    if (s == HS_HD_READY) {
++        h_activate(s, 0);
++        return;
++    }
++    for (i = 0; i < h_nitems_now; i++) {
++        const HItem *it = &h_items_now[i];
++        if (!h_in(it->r, mx, my))
++            continue;
++        h_focus = it->id;
++        if (h_value_row(s, it)) {
++            int vx = it->r.x + it->r.w - 18 - 330;
++            h_row_change(s, it->row, mx < vx + 60 && mx >= vx - 20 ? -1 : 1);
++        } else {
++            h_activate(s, it->id);
++        }
++        return;
++    }
++}
++
++static void home_wheel(int rows, int mx, int my)
++{
++    HomeScreen s = h_screen();
++    int cur = h_focus < 0 ? h_default : h_focus;
++    int count = s == HS_KEYS ? BIND_CONTROLS + H_KEY_EXTRA : BIND_CONTROLS + 1;
++
++    (void)mx; (void)my;
++    if (s != HS_CONTROLS && s != HS_KEYS)
++        return;
++    /* The wheel moves the focus down the list, which scrolls it. */
++    if (cur < ID_ROW)
++        cur = ID_ROW;
++    cur += rows;
++    if (cur < ID_ROW) cur = ID_ROW;
++    if (cur >= ID_ROW + count) cur = ID_ROW + count - 1;
++    h_focus = cur;
++}
++
++void launcher_drag(int over)
++{
++    h_drag_over = over && h_screen() == HS_WELCOME;
++}
++
++static void home_dropped(const char *path)
++{
++    h_drag_over = 0;
++    if (!path || !*path || !g_release)
++        return;
++    if (g_rel == REL_SETUP) {
++        g_rel_note[0] = '\0';
++        g_rel_error[0] = '\0';
++        launcher_picked(path);
++    }
++}
++
++/* ------------------------------------------------------------- the tick */
++
++static void home_tick(void)
++{
++    int dx, dy, a, b, t;
++    HomeScreen s;
++
++    g_pulse += 0.006;
++    if (g_pulse > 1.0) g_pulse -= 1.0;
++    launcher_art_tick();
++    if (!h_forced) {
++        hd_tick();
++        if (g_rel == REL_BUILDING) {
++            release_tick();
++            if (g_rel == REL_SETUP && g_rel_error[0] && !g_build_cancelled) {
++                h_build_failed = 1;
++                h_build_stage_failed = h_step_of(g_build_stage);
++            }
++            if (g_rel == REL_SETUP && g_build_cancelled) {
++                g_rel_note[0] = '\0';   /* Welcome says it all */
++                h_stop_dialog = 0;
++            }
++        }
++        /* There is no "built" stop: on to the HD offer, or the front. */
++        if (g_rel == REL_DONE) {
++            g_rel = REL_READY;
++            h_refreshing = 0;
++            h_open_view(HV_FRONT, HV_FRONT, -1);
++            h_say(g_rel_relinking ? "Found it" : "Your game is ready");
++            if (g_rel_relinking)
++                h_toast[0] = '\0';
++        }
++        /* The pack came in while its screen was up: say so, then the front. */
++        if (g_rel == REL_HD && h_hd_busy())
++            h_hd_watching = 1;
++        if (g_rel == REL_HD && g_hd_ready && !h_ready_at) {
++            if (h_hd_watching)
++                h_ready_at = lhost_ticks();
++            else
++                g_rel = REL_READY;
++        }
++        if (h_ready_at && lhost_ticks() - h_ready_at >= 2000) {
++            h_ready_at = 0;
++            h_hd_watching = 0;
++            g_rel = REL_READY;
++            h_open_view(HV_FRONT, HV_FRONT, -1);
++        }
++        /* Cancelled: until get-hd.sh has stopped, what it last said is old. */
++        if (h_hd_stopping) {
++            char path[LAUNCHER_PATH + 32];
++            FILE *f;
++            snprintf(path, sizeof path, "%s/hd-stop", g_user_dir);
++            f = fopen(path, "rb");
++            if (f) {
++                fclose(f);
++                g_hd_state[0] = '\0';
++                snprintf(path, sizeof path, "%s/hd-status.json", g_user_dir);
++                remove(path);
++            } else {
++                h_hd_stopping = 0;
++            }
++        }
++    }
++
++    g_pad_seen = pad_poll(&dx, &dy, &a, &b, &t);
++    if (h_pad_was >= 0 && g_pad_seen != h_pad_was)
++        h_say(g_pad_seen ? "Controller connected" : "Controller disconnected");
++    h_pad_was = g_pad_seen;
++
++    s = h_screen();
++    if (s == HS_CAPTURE) {
++        const BindPort *bp = &g_bind.port[0];
++        int k = capture_control();
++        char before[BIND_SOURCE_LEN];
++
++        if (b && g_bind_col == 0) {
++            g_capturing = 0;            /* B cancels: the design's rule */
++            return;
++        }
++        snprintf(before, sizeof before, "%s",
++                 k >= 0 ? (g_bind_col ? bp->key_src[k] : bp->pad_src[k]) : "");
++        capture_tick();
++        if (!g_capturing && k >= 0) {
++            /* What was already on that button moves to the old one. */
++            char *now = g_bind_col ? g_bind.port[0].key_src[k] : g_bind.port[0].pad_src[k];
++            int j;
++            if (strcmp(now, before) != 0) {
++                for (j = 0; j < BIND_CONTROLS; j++) {
++                    char *o = g_bind_col ? g_bind.port[0].key_src[j] : g_bind.port[0].pad_src[j];
++                    if (j != k && !strcmp(o, now)) {
++                        char msg[96];
++                        snprintf(o, BIND_SOURCE_LEN, "%s", before);
++                        snprintf(msg, sizeof msg, "Swapped with %s", bind_control_labels[j]);
++                        h_say(msg);
++                        break;
++                    }
++                }
++                h_save();
++            }
++        }
++        return;
++    }
++    if (g_pad_seen && (dx || dy || a || b || t || g_pad_start))
++        home_nav(dx, dy, a && !g_pad_start, b, t, g_pad_start);
++}
++
++/* ------------------------------------------------------------- start */
++
++/* RECOMP_LAUNCHER_SCREEN=<id>: open on one of the design's screens, with
++ * made-up progress where it needs some, for a still picture
++ * (RECOMP_LAUNCHER_SHOT). Nothing is saved, started or downloaded. */
++static void h_force(const char *id)
++{
++    uint64_t now = lhost_ticks();
++
++    h_forced = 1;
++    if (!g_release_version[0])
++        snprintf(g_release_version, sizeof g_release_version, "1.0");
++    if (!strcmp(id, "2a") || !strcmp(id, "2b") || !strcmp(id, "2c") || !strcmp(id, "2d") ||
++        !strcmp(id, "2f")) {
++        g_release = 1;
++        g_rel = REL_READY;
++        g_hd_have = 1;
++        g_hd_total = 1.4e9;
++        snprintf(g_hd_state, sizeof g_hd_state, "done");
++        g_hd_ready = 1;
++        if (!strcmp(id, "2b")) {
++            snprintf(g_hd_state, sizeof g_hd_state, "downloading");
++            g_hd_ready = 0;
++            g_hd_done = 0.61 * 1.4e9;
++        } else if (!strcmp(id, "2c")) {
++            g_hd_state[0] = '\0';
++            g_hd_ready = 0;
++        } else if (!strcmp(id, "2d")) {
++            h_say("Controller disconnected");
++        } else if (!strcmp(id, "2f")) {
++            g_rel = REL_SETUP;
++            g_rel_moved = 1;
++        }
++    } else if (!strcmp(id, "2g") || !strcmp(id, "2h")) {
++        g_release = 1;
++        g_rel = REL_SETUP;
++        h_drag_over = !strcmp(id, "2h");
++    } else if (!strcmp(id, "2i")) {
++        g_release = 1;
++        g_rel = REL_BUILDING;
++        g_rel_relinking = 1;
++    } else if (!strcmp(id, "2q") || !strcmp(id, "2j")) {
++        g_release = 1;
++        g_rel = REL_SETUP;
++        g_rel_unsupported = 1;
++        snprintf(g_rel_error, sizeof g_rel_error,
++                 "This isn't a copy of %s this release supports. Its default.xbe is %s (%s, %s),"
++                 " SHA-1 0f3c1e2d9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e. This release was made for: x.",
++                 g_title_name, !strcmp(id, "2j") ? g_title_name : "Halo: Combat Evolved",
++                 "4D530004", "Europe");
++    } else if (!strcmp(id, "2k") || !strcmp(id, "2w") || !strcmp(id, "3l")) {
++        g_release = 1;
++        g_rel = REL_BUILDING;
++        g_build_progress = !strcmp(id, "3l") ? 0.45 : 0.62;
++        snprintf(g_build_stage, sizeof g_build_stage, !strcmp(id, "3l") ? "compile" : "compile");
++        g_build_started = now > 60000 ? now - 60000 : 0;
++        h_stop_dialog = !strcmp(id, "2w");
++        h_refreshing = !strcmp(id, "3l");
++    } else if (!strcmp(id, "2l")) {
++        g_release = 1;
++        g_rel = REL_SETUP;
++        h_build_failed = 1;
++        h_build_stage_failed = 2;
++        snprintf(g_rel_error, sizeof g_rel_error, "The build stopped (exit 1).");
++    } else if (!strcmp(id, "2m") || !strcmp(id, "2n") || !strcmp(id, "2u") ||
++               !strcmp(id, "2v")) {
++        g_release = 1;
++        g_rel = REL_HD;
++        g_hd_have = 1;
++        g_hd_total = 1.4e9;
++        g_hd_state[0] = '\0';
++        if (!strcmp(id, "2n")) {
++            snprintf(g_hd_state, sizeof g_hd_state, "downloading");
++            g_hd_done = 854e6;
++            g_hd_eta = 180;
++        } else if (!strcmp(id, "2u") || !strcmp(id, "2v")) {
++            snprintf(g_hd_state, sizeof g_hd_state, "error");
++            snprintf(g_hd_error, sizeof g_hd_error, !strcmp(id, "2u")
++                     ? "The HD pack could not be unpacked. Check your free disk space."
++                     : "The download stopped. Check your internet connection and try again.");
++        }
++    } else if (!strcmp(id, "2p")) {
++        g_release = 1;
++        g_rel = REL_HD;
++        g_hd_ready = 1;
++        h_ready_at = 1;
++    } else if (!strcmp(id, "3a")) {
++        h_view = HV_LOOK;
++    } else if (!strcmp(id, "3b")) {
++        h_view = HV_PICTURE;
++    } else if (!strcmp(id, "3c")) {
++        h_view = HV_EFFECTS;
++    } else if (!strcmp(id, "3d")) {
++        h_view = HV_GAME;
++    } else if (!strcmp(id, "3e")) {
++        h_view = HV_CONTROLS;
++    } else if (!strcmp(id, "3f")) {
++        h_view = HV_CONTROLS;
++        h_capture_start(0, 0);
++    } else if (!strcmp(id, "3h")) {
++        h_view = HV_KEYS;
++    } else if (!strcmp(id, "3i")) {
++        g_release = 1;
++        g_rel = REL_READY;
++        h_view = HV_ABOUT;
++    }
++}
++
++static void home_init(void)
++{
++    const char *forced = getenv("RECOMP_LAUNCHER_SCREEN");
++
++    h_build_rows();
++    if (forced && *forced) {
++        h_force(forced);
++        return;
++    }
++    if (g_release && g_user_dir[0]) {
++        char path[LAUNCHER_PATH + 32], text[16];
++
++        /* Put off before: the front screen, with the HD tile offering it. */
++        snprintf(path, sizeof path, "%s/hd-later", g_user_dir);
++        if (read_small_file(path, text, sizeof text))
++            g_hd_skipped = 1;
++        h_remove_flag("hd-stop");
++        /* Built by the release before this one: build again, from the disc it
++         * was built from, without asking. */
++        if (g_rel == REL_SETUP && g_rel_stale && g_source[0] && !g_rel_error[0]) {
++            h_refreshing = 1;
++            release_start_build();
++        }
++    }
++}
+diff --git a/src/launcher/launcher_sdl.c b/src/launcher/launcher_sdl.c
+index 73ebc2e..3316177 100644
+--- a/src/launcher/launcher_sdl.c
++++ b/src/launcher/launcher_sdl.c
+@@ -61,7 +61,8 @@ int lhost_open_folder(const char *path)
+ 
+     if (!path)
+         return 0;
+-    snprintf(url, sizeof url, "file://%s", path);
++    /* A web address as it is; anything else is a file or a folder. */
++    snprintf(url, sizeof url, strstr(path, "://") ? "%s" : "file://%s", path);
+     return SDL_OpenURL(url);
+ }
+ 
+@@ -641,8 +642,16 @@ int main(int argc, char **argv)
+             case SDL_EVENT_TEXT_INPUT:
+                 on_text(e.text.text);
+                 break;
++            case SDL_EVENT_DROP_BEGIN:
++            case SDL_EVENT_DROP_POSITION:
++                launcher_drag(1);           /* something is held over the window */
++                break;
++            case SDL_EVENT_DROP_COMPLETE:
++                launcher_drag(0);
++                break;
+             case SDL_EVENT_DROP_FILE:
+                 /* A disc image or folder dragged onto the window. */
++                launcher_drag(0);
+                 launcher_dropped(e.drop.data);
+                 break;
+             case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+diff --git a/src/launcher/launcher_theme.c b/src/launcher/launcher_theme.c
+index 83f9143..644dd29 100644
+--- a/src/launcher/launcher_theme.c
++++ b/src/launcher/launcher_theme.c
+@@ -932,3 +932,197 @@ void theme_arrows(ThemeRect r, int can_left, int can_right, double lit)
+         }
+     }
+ }
++
++/* ------------------------------------------------- rounded shapes (HOME) */
++
++/* The home layout's pieces (recomp_add_launcher HOME): rounded rectangles
++ * with any corner radius, filled flat or with a gradient, stroked solid or
++ * dashed, and the soft shadows and glows a CSS box-shadow gives. Each is a
++ * signed distance to the shape (rrect_distance), so edges are antialiased
++ * at any scale and a glow is the same arithmetic as an edge. Colours are
++ * 0xRRGGBB, lengths window units. */
++
++static double rr_radius(ThemeRect r, double radius)
++{
++    double m = (r.w < r.h ? r.w : r.h) * 0.5;
++
++    return radius < 0 ? 0 : (radius > m ? m : radius);
++}
++
++/* How much of the pixel centred at (px, py), in window units, lies inside:
++ * 0..1 across one pixel's width of the edge. */
++static double rr_cover(double d)
++{
++    return clamp01(0.5 - d * theme_scale);
++}
++
++static void rr_bounds(ThemeRect r, double pad, int *x0, int *y0, int *x1, int *y1)
++{
++    ThemeRect b;
++    int p = (int)ceil(pad) + 1;
++
++    b.x = r.x - p; b.y = r.y - p; b.w = r.w + 2 * p; b.h = r.h + 2 * p;
++    px_rect(b, x0, y0, x1, y1);
++}
++
++void theme_rrect(ThemeRect r, double radius, uint32_t rgb, double alpha)
++{
++    int x0, y0, x1, y1, x, y;
++
++    if (!theme_px || alpha <= 0 || r.w <= 0 || r.h <= 0)
++        return;
++    radius = rr_radius(r, radius);
++    rr_bounds(r, 0, &x0, &y0, &x1, &y1);
++    for (y = y0; y < y1; y++)
++        for (x = x0; x < x1; x++) {
++            double c = rr_cover(rrect_distance((x + 0.5) / theme_scale, (y + 0.5) / theme_scale, r, radius));
++            if (c > 0)
++                blend(x, y, RGB_R(rgb), RGB_G(rgb), RGB_B(rgb), alpha * c);
++        }
++}
++
++/* A gradient from `a` to `b`: down the shape (vertical 1) or across it. */
++void theme_rrect_grad(ThemeRect r, double radius, uint32_t a, uint32_t b, int vertical, double alpha)
++{
++    int x0, y0, x1, y1, x, y;
++
++    if (!theme_px || alpha <= 0 || r.w <= 0 || r.h <= 0)
++        return;
++    radius = rr_radius(r, radius);
++    rr_bounds(r, 0, &x0, &y0, &x1, &y1);
++    for (y = y0; y < y1; y++)
++        for (x = x0; x < x1; x++) {
++            double ux = (x + 0.5) / theme_scale, uy = (y + 0.5) / theme_scale;
++            double c = rr_cover(rrect_distance(ux, uy, r, radius)), t;
++
++            if (c <= 0)
++                continue;
++            t = vertical ? (uy - r.y) / (r.h > 0 ? r.h : 1) : (ux - r.x) / (r.w > 0 ? r.w : 1);
++            t = clamp01(t);
++            blend(x, y, (int)(RGB_R(a) + (RGB_R(b) - RGB_R(a)) * t),
++                  (int)(RGB_G(a) + (RGB_G(b) - RGB_G(a)) * t),
++                  (int)(RGB_B(a) + (RGB_B(b) - RGB_B(a)) * t), alpha * c);
++        }
++}
++
++/* Where along the outline of a rounded rectangle a point nearest it sits,
++ * clockwise from the top edge's left end, in window units: what a dash
++ * pattern is measured along. */
++static double rr_perimeter_at(double px, double py, ThemeRect r, double radius)
++{
++    double hx = r.w * 0.5, hy = r.h * 0.5, cx = r.x + hx, cy = r.y + hy;
++    double sx = hx - radius, sy = hy - radius;          /* the straight halves */
++    double dx = px - cx, dy = py - cy;
++    double top = 2 * sx, right = 2 * sy, arc = 3.14159265358979 * 0.5 * radius;
++
++    if (dx > sx && dy < -sy)                            /* top right corner */
++        return top + arc * (atan2(dx - sx, -(dy + sy)) / 1.5707963);
++    if (dx > sx && dy > sy)                             /* bottom right */
++        return top + arc + right + arc * (atan2(dy - sy, dx - sx) / 1.5707963);
++    if (dx < -sx && dy > sy)                            /* bottom left */
++        return 2 * top + 2 * arc + right + arc * (atan2(-(dx + sx), dy - sy) / 1.5707963);
++    if (dx < -sx && dy < -sy)                           /* top left */
++        return 2 * top + 3 * arc + 2 * right + arc * (atan2(-(dy + sy), -(dx + sx)) / 1.5707963);
++    /* The nearest straight edge. */
++    {
++        double et = dy + hy, eb = hy - dy, el = dx + hx, er = hx - dx, m = et;
++
++        if (eb < m) m = eb;
++        if (el < m) m = el;
++        if (er < m) m = er;
++        if (m == et) return dx + sx;
++        if (m == er) return top + arc + (dy + sy);
++        if (m == eb) return top + 2 * arc + right + (sx - dx);
++        return 2 * top + 3 * arc + right + (sy - dy);
++    }
++}
++
++/* An outline `width` wide just inside r. `dash` > 0 breaks it into dashes
++ * that long with gaps as long. */
++void theme_rrect_stroke(ThemeRect r, double radius, double width, uint32_t rgb, double alpha, double dash)
++{
++    int x0, y0, x1, y1, x, y;
++
++    if (!theme_px || alpha <= 0 || width <= 0 || r.w <= 0 || r.h <= 0)
++        return;
++    radius = rr_radius(r, radius);
++    rr_bounds(r, 0, &x0, &y0, &x1, &y1);
++    for (y = y0; y < y1; y++)
++        for (x = x0; x < x1; x++) {
++            double ux = (x + 0.5) / theme_scale, uy = (y + 0.5) / theme_scale;
++            double c = rr_cover(rrect_distance(ux, uy, r, radius));
++            double din;
++
++            if (c <= 0)
++                continue;
++            /* The inner edge, as a distance from r's own outline. */
++            din = rrect_distance(ux, uy, r, radius) + width;
++            c -= rr_cover(din);
++            if (c <= 0)
++                continue;
++            if (dash > 0) {
++                double s = rr_perimeter_at(ux, uy, r, radius);
++                if (fmod(s < 0 ? -s : s, dash * 2) >= dash)
++                    continue;
++            }
++            blend(x, y, RGB_R(rgb), RGB_G(rgb), RGB_B(rgb), alpha * c);
++        }
++}
++
++/* A CSS box-shadow, outside or not: the shape moved by (dx, dy), grown by
++ * `spread`, its edge blurred over `blur`. A glow is one with no offset. */
++void theme_rrect_shadow(ThemeRect r, double radius, double dx, double dy, double blur,
++                        double spread, uint32_t rgb, double alpha)
++{
++    ThemeRect s = r;
++    double sigma = blur > 0 ? blur * 0.5 : 0.01, rad;
++    int x0, y0, x1, y1, x, y;
++
++    if (!theme_px || alpha <= 0)
++        return;
++    s.x = (int)lround(r.x + dx - spread);
++    s.y = (int)lround(r.y + dy - spread);
++    s.w = (int)lround(r.w + 2 * spread);
++    s.h = (int)lround(r.h + 2 * spread);
++    rad = rr_radius(s, radius + spread);
++    rr_bounds(s, blur * 1.6, &x0, &y0, &x1, &y1);
++    for (y = y0; y < y1; y++)
++        for (x = x0; x < x1; x++) {
++            double d = rrect_distance((x + 0.5) / theme_scale, (y + 0.5) / theme_scale, s, rad);
++            double a = 0.5 * erfc(d / (sigma * 1.41421356));
++
++            if (a > 0.002)
++                blend(x, y, RGB_R(rgb), RGB_G(rgb), RGB_B(rgb), alpha * a);
++        }
++}
++
++/* A horizontal gradient through n stops, `at` 0 (left) to 1 (right). */
++void theme_hgrad(ThemeRect r, int n, const double *at, const uint32_t *rgb, const double *alpha)
++{
++    int x0, y0, x1, y1, x, y, k;
++
++    if (!theme_px || n < 1)
++        return;
++    px_rect(r, &x0, &y0, &x1, &y1);
++    for (x = x0; x < x1; x++) {
++        double t = r.w > 0 ? ((x + 0.5) / theme_scale - r.x) / r.w : 0, u, a;
++        int cr, cg, cb;
++
++        for (k = 0; k + 1 < n && t > at[k + 1]; k++)
++            ;
++        if (k + 1 >= n || t <= at[0]) {
++            k = t <= at[0] ? 0 : n - 1;
++            cr = RGB_R(rgb[k]); cg = RGB_G(rgb[k]); cb = RGB_B(rgb[k]); a = alpha[k];
++        } else {
++            u = (t - at[k]) / (at[k + 1] - at[k] > 1e-9 ? at[k + 1] - at[k] : 1e-9);
++            cr = (int)(RGB_R(rgb[k]) + (RGB_R(rgb[k + 1]) - RGB_R(rgb[k])) * u);
++            cg = (int)(RGB_G(rgb[k]) + (RGB_G(rgb[k + 1]) - RGB_G(rgb[k])) * u);
++            cb = (int)(RGB_B(rgb[k]) + (RGB_B(rgb[k + 1]) - RGB_B(rgb[k])) * u);
++            a = alpha[k] + (alpha[k + 1] - alpha[k]) * u;
++        }
++        if (a <= 0)
++            continue;
++        for (y = y0; y < y1; y++)
++            blend(x, y, cr, cg, cb, a);
++    }
++}
+diff --git a/src/launcher/launcher_theme.h b/src/launcher/launcher_theme.h
+index 4186351..621bd87 100644
+--- a/src/launcher/launcher_theme.h
++++ b/src/launcher/launcher_theme.h
+@@ -187,4 +187,25 @@ enum { THEME_FACE_BODY, THEME_FACE_DISPLAY, THEME_FACE_HEAVY };
+ void theme_text_ex(ThemeRect r, const char *text, int size, int weight, COLORREF colour,
+                    ThemeAlign align, int tracking, int face, int shadow);
+ 
++/* ---- the home layout's pieces (recomp_add_launcher HOME) ----
++ * Rounded rectangles with any corner radius (launcher_theme.c): filled, a
++ * two-colour gradient down (vertical 1) or across, an outline just inside
++ * the shape (dashed when `dash` > 0), and a CSS-style box shadow, which with
++ * no offset is a glow. */
++void theme_rrect(ThemeRect r, double radius, uint32_t rgb, double alpha);
++void theme_rrect_grad(ThemeRect r, double radius, uint32_t a, uint32_t b, int vertical, double alpha);
++void theme_rrect_stroke(ThemeRect r, double radius, double width, uint32_t rgb, double alpha, double dash);
++void theme_rrect_shadow(ThemeRect r, double radius, double dx, double dy, double blur,
++                        double spread, uint32_t rgb, double alpha);
++void theme_hgrad(ThemeRect r, int n, const double *at, const uint32_t *rgb, const double *alpha);
++/* Text at a size in window units (CSS pixels, not points), weight 400..800,
++ * letter spacing as a percentage of the size (-2 tightens by 2%). Returns
++ * the width it took. theme_text_px_width measures without drawing. The
++ * wrapped form lays lines `line_height` times the size apart, from the top. */
++double theme_text_px(ThemeRect r, const char *text, double px, int weight, uint32_t rgb,
++                     double alpha, ThemeAlign align, double tracking);
++double theme_text_px_width(const char *text, double px, int weight, double tracking);
++void   theme_text_px_wrapped(ThemeRect r, const char *text, double px, int weight, uint32_t rgb,
++                             double alpha, ThemeAlign align, double line_height);
++
+ #endif /* XBOXRECOMP_LAUNCHER_THEME_H */
+diff --git a/src/launcher/launcher_theme_coretext.c b/src/launcher/launcher_theme_coretext.c
+index 46ccee3..8e55802 100644
+--- a/src/launcher/launcher_theme_coretext.c
++++ b/src/launcher/launcher_theme_coretext.c
+@@ -266,3 +266,186 @@ void theme_text_ex(ThemeRect r, const char *text, int size, int weight, COLORREF
+     }
+     theme_text(r, text, size, weight, colour, align);
+ }
++
++/* ---------------------------------------------- text in window units */
++
++/* The home layout's text (launcher_theme.h): sizes in window units, five
++ * weights of the system face, letter spacing, and alpha. */
++typedef struct PxFont { int key, weight; CTFontRef font; } PxFont;
++static PxFont g_px_fonts[48];
++
++static CTFontRef px_font(double px, int weight)
++{
++    int key = (int)lround(px * 4.0), i;
++    CTFontRef base, font;
++
++    for (i = 0; i < (int)(sizeof g_px_fonts / sizeof g_px_fonts[0]) && g_px_fonts[i].font; i++)
++        if (g_px_fonts[i].key == key && g_px_fonts[i].weight == weight)
++            return g_px_fonts[i].font;
++    base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, px, NULL);
++    if (!base)
++        return NULL;
++    font = base;
++    if (weight != 400) {
++        /* CoreText's weights, -1..1 with 0 regular (NSFontWeight*). */
++        CGFloat w = weight >= 800 ? 0.56 : weight >= 700 ? 0.4 : weight >= 600 ? 0.3
++                  : weight >= 500 ? 0.23 : weight <= 300 ? -0.4 : 0.0;
++        CFNumberRef wn = CFNumberCreate(NULL, kCFNumberCGFloatType, &w);
++        const void *tk[] = { kCTFontWeightTrait };
++        const void *tv[] = { wn };
++        CFDictionaryRef traits = CFDictionaryCreate(NULL, tk, tv, 1, &kCFTypeDictionaryKeyCallBacks,
++                                                    &kCFTypeDictionaryValueCallBacks);
++        const void *ak[] = { kCTFontTraitsAttribute };
++        const void *av[] = { traits };
++        CFDictionaryRef attrs = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks,
++                                                   &kCFTypeDictionaryValueCallBacks);
++        CTFontDescriptorRef d0 = CTFontCopyFontDescriptor(base);
++        CTFontDescriptorRef d1 = CTFontDescriptorCreateCopyWithAttributes(d0, attrs);
++        CTFontRef weighted = CTFontCreateWithFontDescriptor(d1, px, NULL);
++
++        CFRelease(d1); CFRelease(d0); CFRelease(attrs); CFRelease(traits); CFRelease(wn);
++        if (weighted) {
++            CFRelease(base);
++            font = weighted;
++        }
++    }
++    if (i < (int)(sizeof g_px_fonts / sizeof g_px_fonts[0])) {
++        g_px_fonts[i].key = key;
++        g_px_fonts[i].weight = weight;
++        g_px_fonts[i].font = font;
++    }
++    return font;
++}
++
++static CFAttributedStringRef px_styled(const char *text, double px, int weight, uint32_t rgb,
++                                       double alpha, double tracking, int align, double line_height)
++{
++    CTFontRef font = px_font(px, weight);
++    CFStringRef str;
++    CGColorRef cg;
++    CFNumberRef kern;
++    CFDictionaryRef attrs;
++    CFAttributedStringRef out;
++    CTParagraphStyleRef para = NULL;
++    const void *k[4], *v[4];
++    CGFloat kv = (CGFloat)(px * tracking / 100.0);
++    int n = 3;
++
++    if (!font)
++        return NULL;
++    str = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
++    if (!str)
++        return NULL;
++    cg = CGColorCreateSRGB(((rgb >> 16) & 0xFF) / 255.0, ((rgb >> 8) & 0xFF) / 255.0,
++                           (rgb & 0xFF) / 255.0, alpha);
++    kern = CFNumberCreate(NULL, kCFNumberCGFloatType, &kv);
++    k[0] = kCTFontAttributeName;            v[0] = font;
++    k[1] = kCTForegroundColorAttributeName; v[1] = cg;
++    k[2] = kCTKernAttributeName;            v[2] = kern;
++    if (line_height > 0) {
++        CTTextAlignment ta = align == THEME_CENTRE ? kCTTextAlignmentCenter
++                           : align == THEME_RIGHT ? kCTTextAlignmentRight : kCTTextAlignmentLeft;
++        CGFloat lh = (CGFloat)(px * line_height);
++        CTParagraphStyleSetting set[] = {
++            { kCTParagraphStyleSpecifierAlignment, sizeof ta, &ta },
++            { kCTParagraphStyleSpecifierMinimumLineHeight, sizeof lh, &lh },
++            { kCTParagraphStyleSpecifierMaximumLineHeight, sizeof lh, &lh },
++        };
++        para = CTParagraphStyleCreate(set, 3);
++        k[3] = kCTParagraphStyleAttributeName; v[3] = para;
++        n = 4;
++    }
++    attrs = CFDictionaryCreate(NULL, k, v, n, &kCFTypeDictionaryKeyCallBacks,
++                               &kCFTypeDictionaryValueCallBacks);
++    out = CFAttributedStringCreate(NULL, str, attrs);
++    CFRelease(attrs);
++    if (para) CFRelease(para);
++    CFRelease(kern);
++    CGColorRelease(cg);
++    CFRelease(str);
++    return out;
++}
++
++double theme_text_px_width(const char *text, double px, int weight, double tracking)
++{
++    CFAttributedStringRef s;
++    CTLineRef line;
++    double w;
++
++    if (!text || !*text)
++        return 0.0;
++    s = px_styled(text, px, weight, 0, 1.0, tracking, THEME_LEFT, 0);
++    if (!s)
++        return 0.0;
++    line = CTLineCreateWithAttributedString(s);
++    CFRelease(s);
++    if (!line)
++        return 0.0;
++    w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
++    CFRelease(line);
++    return w;
++}
++
++double theme_text_px(ThemeRect r, const char *text, double px, int weight, uint32_t rgb,
++                     double alpha, ThemeAlign align, double tracking)
++{
++    CFAttributedStringRef s;
++    CTLineRef line;
++    CGFloat ascent, descent, leading, width, x, baseline;
++
++    if (!g_cg || !text || !*text || alpha <= 0)
++        return 0.0;
++    s = px_styled(text, px, weight, rgb, alpha, tracking, THEME_LEFT, 0);
++    if (!s)
++        return 0.0;
++    line = CTLineCreateWithAttributedString(s);
++    CFRelease(s);
++    if (!line)
++        return 0.0;
++    width = (CGFloat)CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
++    x = r.x;
++    if (align == THEME_CENTRE)
++        x = r.x + (r.w - width) * 0.5;
++    else if (align == THEME_RIGHT)
++        x = r.x + r.w - width;
++    /* Centred on the cap height and descender as CSS centres a line box. */
++    baseline = r.y + (r.h - (ascent + descent)) * 0.5 + ascent;
++    CGContextSaveGState(g_cg);
++    CGContextSetTextMatrix(g_cg, CGAffineTransformIdentity);
++    CGContextSetTextPosition(g_cg, x, g_units_h - baseline);
++    CTLineDraw(line, g_cg);
++    CGContextRestoreGState(g_cg);
++    CFRelease(line);
++    return width;
++}
++
++void theme_text_px_wrapped(ThemeRect r, const char *text, double px, int weight, uint32_t rgb,
++                           double alpha, ThemeAlign align, double line_height)
++{
++    CFAttributedStringRef s;
++    CTFramesetterRef fs;
++    CGMutablePathRef path;
++    CTFrameRef frame;
++
++    if (!g_cg || !text || !*text || alpha <= 0)
++        return;
++    s = px_styled(text, px, weight, rgb, alpha, 0, align, line_height > 0 ? line_height : 1.25);
++    if (!s)
++        return;
++    fs = CTFramesetterCreateWithAttributedString(s);
++    CFRelease(s);
++    if (!fs)
++        return;
++    path = CGPathCreateMutable();
++    CGPathAddRect(path, NULL, cg_rect(r));
++    frame = CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), path, NULL);
++    if (frame) {
++        CGContextSaveGState(g_cg);
++        CGContextSetTextMatrix(g_cg, CGAffineTransformIdentity);
++        CTFrameDraw(frame, g_cg);
++        CGContextRestoreGState(g_cg);
++        CFRelease(frame);
++    }
++    CGPathRelease(path);
++    CFRelease(fs);
++}
+diff --git a/src/launcher/launcher_theme_freetype.c b/src/launcher/launcher_theme_freetype.c
+index b037c0c..848864f 100644
+--- a/src/launcher/launcher_theme_freetype.c
++++ b/src/launcher/launcher_theme_freetype.c
+@@ -416,3 +416,27 @@ void theme_text_ex(ThemeRect r, const char *text, int size, int weight, COLORREF
+     }
+     theme_text(r, text, size, weight, colour, align);
+ }
++
++/* The home layout's text (launcher_theme.h). This host draws it with its
++ * own text call, at the nearest point size; letter spacing and alpha are
++ * left out, and the width is an estimate. */
++double theme_text_px_width(const char *text, double px, int weight, double tracking)
++{
++    (void)weight; (void)tracking;
++    return text ? strlen(text) * px * 0.55 : 0.0;
++}
++
++double theme_text_px(ThemeRect r, const char *text, double px, int weight, uint32_t rgb,
++                     double alpha, ThemeAlign align, double tracking)
++{
++    (void)alpha;
++    theme_text(r, text, (int)(px * 0.75 + 0.5), weight, THEME_RGB_(rgb), align);
++    return theme_text_px_width(text, px, weight, tracking);
++}
++
++void theme_text_px_wrapped(ThemeRect r, const char *text, double px, int weight, uint32_t rgb,
++                           double alpha, ThemeAlign align, double line_height)
++{
++    (void)weight; (void)alpha; (void)align; (void)line_height;
++    theme_text_wrapped(r, text, (int)(px * 0.75 + 0.5), THEME_RGB_(rgb));
++}
+diff --git a/src/launcher/launcher_theme_gdi.c b/src/launcher/launcher_theme_gdi.c
+index 9d52c39..b002fc0 100644
+--- a/src/launcher/launcher_theme_gdi.c
++++ b/src/launcher/launcher_theme_gdi.c
+@@ -182,3 +182,27 @@ void theme_text_wrapped(ThemeRect r, const char *text, int size, COLORREF colour
+     SelectObject(g_dc, old);
+     DeleteObject(font);
+ }
++
++/* The home layout's text (launcher_theme.h). This host draws it with its
++ * own text call, at the nearest point size; letter spacing and alpha are
++ * left out, and the width is an estimate. */
++double theme_text_px_width(const char *text, double px, int weight, double tracking)
++{
++    (void)weight; (void)tracking;
++    return text ? strlen(text) * px * 0.55 : 0.0;
++}
++
++double theme_text_px(ThemeRect r, const char *text, double px, int weight, uint32_t rgb,
++                     double alpha, ThemeAlign align, double tracking)
++{
++    (void)alpha;
++    theme_text(r, text, (int)(px * 0.75 + 0.5), weight, THEME_RGB_(rgb), align);
++    return theme_text_px_width(text, px, weight, tracking);
++}
++
++void theme_text_px_wrapped(ThemeRect r, const char *text, double px, int weight, uint32_t rgb,
++                           double alpha, ThemeAlign align, double line_height)
++{
++    (void)weight; (void)alpha; (void)align; (void)line_height;
++    theme_text_wrapped(r, text, (int)(px * 0.75 + 0.5), THEME_RGB_(rgb));
++}

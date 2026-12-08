@@ -1,0 +1,134 @@
+--- a/src/d3d/d3d8_display.h
++++ b/src/d3d/d3d8_display.h
+@@ -65,6 +65,14 @@
+ void d3d8_display_scene_size(UINT guest_w, UINT guest_h,
+                              UINT *scene_w, UINT *scene_h);
+ 
++/* A surface's, or a texture level's, size in host pixels: the title's size
++ * times the scale it was made at (d3d8_offscreen_scale). GetDesc reports the
++ * title's size for an offscreen target and the scene's for the device's own
++ * depth, so two surfaces that are the same image size can report different
++ * numbers; whether a depth fits a target is asked in these. */
++void d3d8_surface_host_size(IDirect3DSurface8 *surface, UINT *w, UINT *h);
++void d3d8_texture_host_size(IDirect3DTexture8 *texture, UINT level, UINT *w, UINT *h);
++
+ /* Where the scene lands inside a back buffer of bb_w by bb_h: the largest
+  * centred rectangle with the scene's own shape. Equal to the whole buffer
+  * when the two already agree; otherwise the difference is the bars. */
+--- a/src/d3d/d3d8_resources.c
++++ b/src/d3d/d3d8_resources.c
+@@ -1522,8 +1522,29 @@
+ void d3d8_set_scene_scale(UINT s)
+ {
+     g_scene_scale = s ? s : 1;
++}
++
++void d3d8_surface_host_size(IDirect3DSurface8 *surface, UINT *w, UINT *h)
++{
++    D3D8Surface *sf = (D3D8Surface *)surface;
++    UINT s = sf && sf->host_scale > 1 ? sf->host_scale : 1;
++
++    *w = sf ? sf->width * s : 0;
++    *h = sf ? sf->height * s : 0;
+ }
+ 
++void d3d8_texture_host_size(IDirect3DTexture8 *texture, UINT level, UINT *w, UINT *h)
++{
++    D3D8Texture *tex = (D3D8Texture *)texture;
++    UINT s = tex && tex->host_scale > 1 ? tex->host_scale : 1;
++    UINT lw = tex ? tex->width >> level : 0, lh = tex ? tex->height >> level : 0;
++
++    if (tex && lw < 1) lw = 1;
++    if (tex && lh < 1) lh = 1;
++    *w = lw * s;
++    *h = lh * s;
++}
++
+ UINT d3d8_offscreen_scale(UINT w, UINT h)
+ {
+     static int on = -1, said;
+--- a/src/d3d/d3d8_device.c
++++ b/src/d3d/d3d8_device.c
+@@ -2572,28 +2572,27 @@
+         return E_INVALIDARG;
+     }
+     /* D3D11 ignores a binding whose depth is not the target's size, which
+-     * would leave draws going to the previous target. */
+-    if (ds && (ds->width  != (rt ? rt->width  : g_device_state.width) ||
+-               ds->height != (rt ? rt->height : g_device_state.height))) {
+-        fprintf(stderr, "D3D8: SetRenderTarget with depth %ux%u for a %ux%u target\n",
+-                ds->width, ds->height,
+-                rt ? rt->width : g_device_state.width,
+-                rt ? rt->height : g_device_state.height);
+-        return E_INVALIDARG;
+-    }
+-    /* The same in host pixels: a target and a depth are made at the same
+-     * scale for the same size (d3d8_offscreen_scale), so this is a surface
+-     * made some other way, and the backend would ignore the pair. */
+-    if (ds && rt && (rt->host_scale > 1 ? rt->host_scale : 1) !=
+-                    (ds->host_scale > 1 ? ds->host_scale : 1)) {
+-        static int said;
++     * would leave draws going to the previous target. Asked in host pixels
++     * (d3d8_surface_host_size): the device's own depth carries the scene's
++     * size and no scale, an offscreen target the title's size and the
++     * scene's scale, and a title that draws its scene into a texture beside
++     * the device depth (The Cat in the Hat's menus and levels) has the two
++     * the same image size under RECOMP_RES_SCALE while their numbers differ. */
++    if (ds) {
++        UINT dw, dh, tw = g_device_state.width, th = g_device_state.height;
+ 
+-        if (said++ < 4)
+-            fprintf(stderr, "D3D8: SetRenderTarget with a %ux%u depth at %ux for a target "
+-                    "at %ux; refused\n", ds->width, ds->height,
+-                    ds->host_scale > 1 ? ds->host_scale : 1,
+-                    rt->host_scale > 1 ? rt->host_scale : 1);
+-        return E_INVALIDARG;
++        d3d8_surface_host_size(&ds->iface, &dw, &dh);
++        if (rt)
++            d3d8_surface_host_size(&rt->iface, &tw, &th);
++        if (dw != tw || dh != th) {
++            static int said;
++
++            if (said++ < 8)
++                fprintf(stderr, "D3D8: SetRenderTarget with a %ux%u depth (%ux%u at %ux) "
++                        "for a %ux%u target; refused\n", dw, dh, ds->width, ds->height,
++                        ds->host_scale > 1 ? ds->host_scale : 1, tw, th);
++            return E_INVALIDARG;
++        }
+     }
+     if (rt) IDirect3DSurface8_AddRef(pRenderTarget);
+     if (ds) IDirect3DSurface8_AddRef(pZStencilSurface);
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -81,6 +81,7 @@
+ #include "d3d8_overlay.h"
+ #include "d3d8_movie.h"
+ #include "d3d8_xbox_map.h"
++#include "d3d8_display.h"                /* host sizes of surfaces */
+ #include "hle_d3d8_record.h"
+ #include "rhi.h"                         /* rhi_set_wait_hooks */
+ #include "hle_menu.h"                    /* the in-game menu: Esc */
+@@ -5611,13 +5612,18 @@
+  * render-target texture -- the host refuses a depth of another size. */
+ static int device_depth_fits(IDirect3DTexture8 *texture, UINT level)
+ {
+-    D3DSURFACE_DESC dd, td;
++    UINT dw, dh, tw, th;
+ 
+-    if (!g_device_depth ||
+-        FAILED(g_device_depth->lpVtbl->GetDesc(g_device_depth, &dd)) ||
+-        FAILED(texture->lpVtbl->GetLevelDesc(texture, level, &td)))
++    if (!g_device_depth)
+         return 0;
+-    return dd.Width == td.Width && dd.Height == td.Height;
++    /* In host pixels: GetDesc gives the scene's size for the device depth and
++     * the title's for a target made at the scene's scale, which are the same
++     * image under RECOMP_RES_SCALE and never compared equal -- so a title
++     * that draws its scene into a texture beside the device depth got a
++     * scratch depth nothing had cleared, and a black scene. */
++    d3d8_surface_host_size(g_device_depth, &dw, &dh);
++    d3d8_texture_host_size(texture, level, &tw, &th);
++    return dw && dw == tw && dh == th;
+ }
+ 
+ /* The guest data of the surface the screen is drawn into now, and of the

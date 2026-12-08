@@ -1,0 +1,88 @@
+# Never commit the game, anything made from it, or credentials.
+
+# Disc images and the game's program
+*.iso
+*.xiso
+*.xbe
+*.xbx
+*.xdvdfs
+game/
+**/games/CatInTheHat/
+
+# Files extracted from the disc (textures, audio, models, maps, video)
+*.xwb
+*.xsb
+*.xmv
+*.wad
+*.inf
+*.dds
+*.msh
+*.msb
+*.r24
+*.scr
+*.ldf
+*.wav
+*.mp4
+*.bmp
+*.png
+*.jpg
+*.d3dcap
+FMV/
+TDATA/
+UDATA/
+data/
+
+# Recompiled / generated game code
+generated/
+gen/
+**/src/gen/
+**/src/recomp/
+**/recomp/gen/
+_pipeline/
+default_analysis.json
+default_xdk_symbols.json
+
+# HD texture packs and their working folders (derived from game assets)
+hd-pack/
+hd-movies/
+movies-work/
+recompose-tex/
+tools/upscale/models/
+tools/upscale/.venv/
+
+# The Recompose clone, build output, release packages, local play copies
+recompose/
+build/
+build*/
+release/
+app/
+play/
+play-original/
+*.dmg
+*.app/
+*.log
+__pycache__/
+.venv/
+.DS_Store
+
+# Secrets and signing material
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.p8
+*.cer
+*.mobileprovision
+*.provisionprofile
+*.keychain
+*.keychain-db
+notary-*.json
+notary-*.log
+wrangler.jsonc
+wrangler.toml
+.dev.vars
+.claude/
+
+# Keep the README screenshots
+!docs/images/*

@@ -1,0 +1,282 @@
+120 Hz: blend vertex-animated draws between frames (interp_vertices).
+
+Frame interpolation (0017-0018) blends each draw's matrices and bones, so a
+creature whose animation is written into its own vertex data each frame (the
+hall plant, the tree creature) still moved at 60. Draws given to the device
+as user-pointer data (DrawPrimitiveUP / DrawIndexedPrimitiveUP) already carry
+a copy of their vertices in the recorded op, so when a draw in frame N
+matches one in frame N-1 by shape but not content (tier 2), with the same
+size, stride and index bytes, its positions are blended a + (b - a) * t into
+a scratch copy and that is drawn instead. Positions are found from the FVF
+(XYZ) or from the bound declaration's register 0 (FLOAT3/FLOAT4). If any
+vertex moved more than 1/16 of the draw's extent it is a cut or a new object
+in that slot, and frame N's vertices are kept. NaN aborts the blend.
+`interp_vertices = 0` / RECOMP_INTERP_VERTICES=0 turns it off; on by default
+whenever frame_interp is 2. The five-second [INTERP] line adds
+"vertex-animated draws: N drawn with blended positions, M kept at frame N's".
+
+Verified 2026-11-25, scripted runs at 1x with frame_interp 2 and widescreen
+(vb1-vb3): no crash, in-between frames on time; in the hub about 5 draws a
+frame are blended (1,523 blended, 122 kept in 60 s). In-between dumps at
+swaps 1800-1835 (the Cat walking into the hall) show no torn or spiked
+shapes. Not yet seen by hand or at 4x.
+Shared runtime: needs the Windows TS2/BLiNX regression before upstream.
+
+diff --git a/src/d3d/d3d8_vsh.h b/src/d3d/d3d8_vsh.h
+--- a/src/d3d/d3d8_vsh.h
++++ b/src/d3d/d3d8_vsh.h
+@@ -301,6 +301,9 @@
+  * v * c[a] + c[b]), their x components now; 0 when it copies oPos as is. */
+ int  d3d8_vsh_bound_pos_map(float *scale, float *offset);
+ int  d3d8_vsh_bound_input_offset(int reg, UINT *offset);
++/* The same, with the input's format (an RhiFormat, the DXGI number); 0 when
++ * the bound program has no declaration entry for the register. */
++int  d3d8_vsh_bound_input_format(int reg, UINT *offset, int *format);
+ 
+ /**
+  * Generate HLSL vertex shader source from parsed program.
+diff --git a/src/d3d/d3d8_vsh.c b/src/d3d/d3d8_vsh.c
+--- a/src/d3d/d3d8_vsh.c
++++ b/src/d3d/d3d8_vsh.c
+@@ -244,6 +244,19 @@
+     return 0;
+ }
+ 
++int d3d8_vsh_bound_input_format(int reg, UINT *offset, int *format)
++{
++    int i;
++
++    for (i = 0; i < g_bound_decl_count; i++)
++        if (g_bound_decl[i].reg == reg) {
++            if (offset) *offset = g_bound_decl[i].offset;
++            if (format) *format = (int)g_bound_decl[i].format;
++            return 1;
++        }
++    return 0;
++}
++
+ int d3d8_vsh_bound_pos_input(void) { return g_bound_pos_input; }
+ 
+ int d3d8_vsh_bound_pos_map(float *scale, float *offset)
+diff --git a/src/hle/hle_d3d8_record.h b/src/hle/hle_d3d8_record.h
+--- a/src/hle/hle_d3d8_record.h
++++ b/src/hle/hle_d3d8_record.h
+@@ -115,6 +115,11 @@
+ int  hle_d3d8_op_sets_state_only(void (*fn)(const void *arg));
+ void hle_d3d8_interp_draw(void (*fn)(const void *arg), const void *arg, size_t size,
+                           const HleInterpDrawKey *key);
++/* Where a kept draw's vertices (and indices) sit in its payload, for the
++ * interpolator's vertex blend: 1 for a draw that carries them, else 0. */
++int  hle_d3d8_op_vertices(void (*fn)(const void *arg), const void *arg,
++                          size_t *voff, size_t *vbytes, UINT *stride,
++                          size_t *ioff, size_t *ibytes);
+ /* Run fn(arg) once the frame being kept is no longer needed: a release or a
+  * delete the kept ops may still name. */
+ void hle_d3d8_interp_retire(void (*fn)(const void *arg), const void *arg, size_t size);
+diff --git a/src/hle/hle_d3d8_record.c b/src/hle/hle_d3d8_record.c
+--- a/src/hle/hle_d3d8_record.c
++++ b/src/hle/hle_d3d8_record.c
+@@ -1339,6 +1339,31 @@
+                                 p->stride);
+ }
+ 
++int hle_d3d8_op_vertices(void (*fn)(const void *arg), const void *arg,
++                         size_t *voff, size_t *vbytes, UINT *stride,
++                         size_t *ioff, size_t *ibytes)
++{
++    if (fn == op_draw_up) {
++        const dq_draw_up *p = (const dq_draw_up *)arg;
++        *voff = DEFER_ALIGN(sizeof(dq_draw_up));
++        *vbytes = (size_t)d3d8_up_vertices_read((D3DPRIMITIVETYPE)p->type, p->prims) *
++                  p->stride;
++        *stride = p->stride;
++        *ioff = *ibytes = 0;
++        return 1;
++    }
++    if (fn == op_draw_indexed_up) {
++        const dq_draw_indexed_up *p = (const dq_draw_indexed_up *)arg;
++        *ioff = DEFER_ALIGN(sizeof(dq_draw_indexed_up));
++        *ibytes = p->index_bytes;
++        *voff = *ioff + DEFER_ALIGN(p->index_bytes);
++        *vbytes = (size_t)(p->min_index + p->num_vertices) * p->stride;
++        *stride = p->stride;
++        return 1;
++    }
++    return 0;
++}
++
+ HRESULT host_DrawPrimitiveUP(IDirect3DDevice8 *dev, D3DPRIMITIVETYPE type,
+                              UINT prims, const void *vertices, UINT stride)
+ {
+diff --git a/src/hle/hle_d3d8_interp.c b/src/hle/hle_d3d8_interp.c
+--- a/src/hle/hle_d3d8_interp.c
++++ b/src/hle/hle_d3d8_interp.c
+@@ -108,6 +108,8 @@
+     int wvp_hold;                                /* skinned: held at N's (interp_skinned) */
+     int pal_lo;                                  /* skinned, bones mode: the first palette
+                                                   * register (host), or -1 */
++    size_t op_off;                               /* its op in the list's ops */
++    int pos_off;                                 /* its float3 position in a vertex, or -1 */
+ } InterpDraw;
+ 
+ typedef struct {
+@@ -134,6 +136,10 @@
+     double a[12];                                /* A: 3 rows of 4 */
+ } Prepared;
+ 
++static int vertex_blend_setting(void);
++static int vertex_blend_draw(const InterpList *cur, const InterpList *prev,
++                             const op_header *h, double a);
++
+ static int        g_multiple;                    /* frames shown a frame drawn; <2 off */
+ static int        g_on;
+ static int        g_proj = -1, g_aff_first = -1, g_aff_count, g_nregs, g_groups;
+@@ -315,6 +321,21 @@
+     }
+     l->draws[l->ndraws].groups =
+         key->uses_proj && g_aff_count ? d3d8_vsh_bound_reads(g_aff_first, g_aff_count) : 0;
++    l->draws[l->ndraws].op_off = l->len;
++    l->draws[l->ndraws].pos_off = -1;
++    if (key->uses_proj) {
++        /* Where its position is, for the vertex blend: v0 (D3DVSDE_POSITION,
++         * which XDK programs keep) as three or four floats; for a
++         * fixed-function draw, D3DFVF_XYZ at the start. */
++        UINT o;
++        int f;
++        if (key->vs < 0x10000u) {
++            if ((key->vs & 0x00Eu) == 0x002u)
++                l->draws[l->ndraws].pos_off = 0;
++        } else if (d3d8_vsh_bound_input_format(0, &o, &f) && (f == 6 || f == 2)) {
++            l->draws[l->ndraws].pos_off = (int)o;
++        }
++    }
+     r = l->regs + (size_t)l->ndraws * (size_t)g_nregs * 4;
+     if (g_proj >= 0) {
+         int from = l->draws[l->ndraws].wvp_reg >= 0 ? l->draws[l->ndraws].wvp_reg : g_proj;
+@@ -1594,7 +1615,9 @@
+         op_header *h = (op_header *)(cur->ops + off);
+         if (h->draw >= 0)
+             set_draw_registers(h->draw, a);
+-        h->fn(h->size ? (const void *)(h + 1) : NULL);
++        if (!(h->draw >= 0 && vertex_blend_setting() &&
++              vertex_blend_draw(cur, &g_list[g_cur ^ 1], h, a)))
++            h->fn(h->size ? (const void *)(h + 1) : NULL);
+         /* wvp mode: the draw's own register back to N's, as the list has
+          * it, before anything else reads it for something else. */
+         if (h->draw >= 0 && g_wvp && cur->draws[h->draw].wvp_reg >= 0) {
+@@ -1641,6 +1664,104 @@
+     g_shown++;
+ }
+ 
++/* ---------------------------------------------------------- vertex blend
++ *
++ * A creature animated in its vertex data (Cat in the Hat's hall plant, the
++ * tree creature) is drawn with the same matrix each frame and new vertices,
++ * so blending matrices leaves its in-between pose at frame N's: it moved at
++ * the title's rate. A draw matched by shape (tier 2: same program, stride,
++ * count, textures, other bytes) whose indices are the same is drawn instead
++ * from a copy whose positions are a of the way from N-1's to N's. A vertex
++ * that moved more than a quarter of the mesh's size means another pose or
++ * another object, and the draw keeps N's. interp_vertices = 0
++ * (RECOMP_INTERP_VERTICES) turns it off. */
++static uint8_t      *g_vb;
++static size_t        g_vb_cap;
++static unsigned long g_vblend, g_vblend_cut;
++
++static int vertex_blend_setting(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *v = recomp_config_lookup("RECOMP_INTERP_VERTICES", "interp_vertices");
++        on = !(v && (strcmp(v, "off") == 0 || strcmp(v, "0") == 0));
++    }
++    return on;
++}
++
++static int vertex_blend_draw(const InterpList *cur, const InterpList *prev,
++                             const op_header *h, double a)
++{
++    const InterpDraw *d = &cur->draws[h->draw], *pd;
++    const op_header *ph;
++    const uint8_t *va, *vb;
++    size_t vo, vn, io, in, pvo, pvn, pio, pin, i, n;
++    UINT st, pst;
++    float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
++    double move = 0.0, ext;
++    int k;
++
++    if (d->match < 0 || d->tier != 2 || d->pos_off < 0 || !d->key.uses_proj ||
++        d->match >= prev->ndraws)
++        return 0;
++    pd = &prev->draws[d->match];
++    if (pd->pos_off != d->pos_off || pd->op_off + sizeof *ph > prev->len)
++        return 0;
++    ph = (const op_header *)(prev->ops + pd->op_off);
++    if (ph->fn != h->fn || ph->size != h->size || ph->draw != d->match)
++        return 0;
++    if (!hle_d3d8_op_vertices(h->fn, h + 1, &vo, &vn, &st, &io, &in) ||
++        !hle_d3d8_op_vertices(ph->fn, ph + 1, &pvo, &pvn, &pst, &pio, &pin))
++        return 0;
++    if (vo != pvo || vn != pvn || st != pst || in != pin || !st ||
++        vo + vn > h->size || (size_t)d->pos_off + 12 > st)
++        return 0;
++    if (in && memcmp((const uint8_t *)(ph + 1) + io, (const uint8_t *)(h + 1) + io, in))
++        return 0;
++    va = (const uint8_t *)(ph + 1) + vo + d->pos_off;
++    vb = (const uint8_t *)(h + 1) + vo + d->pos_off;
++    n = vn / st;
++    for (i = 0; i < n; i++) {
++        float pa[3], pb[3];
++        double m = 0.0;
++        memcpy(pa, va + i * st, sizeof pa);
++        memcpy(pb, vb + i * st, sizeof pb);
++        for (k = 0; k < 3; k++) {
++            double dd = (double)pb[k] - (double)pa[k];
++            if (pb[k] < lo[k]) lo[k] = pb[k];
++            if (pb[k] > hi[k]) hi[k] = pb[k];
++            m += dd * dd;
++        }
++        if (!(m == m))                           /* NaN */
++            return 0;
++        if (m > move)
++            move = m;
++    }
++    if (move <= 0.0)
++        return 0;                                /* its positions did not change */
++    ext = 0.0;
++    for (k = 0; k < 3; k++)
++        ext += ((double)hi[k] - lo[k]) * ((double)hi[k] - lo[k]);
++    if (move > ext * 0.0625) {                   /* over a quarter of its size */
++        g_vblend_cut++;
++        return 0;
++    }
++    if (!grow(&g_vb, &g_vb_cap, h->size))
++        return 0;
++    memcpy(g_vb, h + 1, h->size);
++    for (i = 0; i < n; i++) {
++        float pa[3], pb[3];
++        memcpy(pa, va + i * st, sizeof pa);
++        memcpy(pb, vb + i * st, sizeof pb);
++        for (k = 0; k < 3; k++)
++            pb[k] = (float)((double)pa[k] + a * ((double)pb[k] - (double)pa[k]));
++        memcpy(g_vb + vo + d->pos_off + i * st, pb, sizeof pb);
++    }
++    h->fn(g_vb);
++    g_vblend++;
++    return 1;
++}
++
+ /* The gate's wait, lent (xbox_Nv2aFlipGateSetIdle). In-between frame k of
+  * n is due k/n of the way from the last frame shown to the vblank that
+  * shows this one; it is started early by what a redraw has been costing,
+@@ -1846,6 +1967,10 @@
+         fprintf(stderr, "[INTERP] skinned draws: %lu with bones blended, %lu kept at "
+                 "frame N's pose (a bone jumped)\n", g_bones_blended, g_bones_cut);
+     g_bones_blended = g_bones_cut = 0;
++    if (g_vblend || g_vblend_cut)
++        fprintf(stderr, "[INTERP] vertex-animated draws: %lu drawn with blended positions, "
++                "%lu kept at frame N's (a vertex jumped)\n", g_vblend, g_vblend_cut);
++    g_vblend = g_vblend_cut = 0;
+     if (g_wvp)
+         fprintf(stderr, "[INTERP] matched 3D draws: %lu own matrix ready, %lu no own register, "
+                 "%lu off the scene target, %lu held, %lu register differs from the frame "

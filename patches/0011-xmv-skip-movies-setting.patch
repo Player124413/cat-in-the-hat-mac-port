@@ -1,0 +1,83 @@
+--- a/src/hle/hle_xmv_play.c	2026-11-25 13:47:36
++++ b/src/hle/hle_xmv_play.c	2026-11-25 13:47:36
+@@ -33,6 +33,7 @@
+ 
+ #include "hle.h"
+ #include "../kernel/xbox_memory_layout.h"   /* xbox_EnvSwitch */
++#include "../config/recomp_config.h"       /* recomp_config_lookup */
+ 
+ #include "audio_output.h"
+ #include "xbox_adpcm.h"
+@@ -96,6 +97,7 @@
+     uint64_t pcm_submitted;
+     int      logged_surface;
+     uint32_t polls;
++    int      skip;                /* named in skip_movies: ends at its first poll */
+ } movie;
+ 
+ static movie g_movies[MAX_MOVIES];
+@@ -352,7 +354,38 @@
+     fflush(stderr);
+     return 1;
+ }
++
++/* skip_movies (RECOMP_XMV_SKIP): movie names, comma or space separated, matched
++ * against the file name without its folder or extension, ignoring case -- for
++ * example "vug, universal, dreamworks, magenta" for a title's boot logos. A
++ * named movie still opens, so the title gets its size, and reports the end of
++ * file at its first poll; the title goes on as if it had played to the end. */
++static int movie_skipped(const char *path)
++{
++    const char *list = recomp_config_lookup("RECOMP_XMV_SKIP", "skip_movies");
++    const char *base = path, *p, *dot;
++    size_t blen;
+ 
++    if (!list || !*list)
++        return 0;
++    for (p = path; *p; p++)
++        if (*p == '\\' || *p == '/' || *p == ':')
++            base = p + 1;
++    dot = strrchr(base, '.');
++    blen = dot ? (size_t)(dot - base) : strlen(base);
++    for (p = list; *p;) {
++        const char *e;
++        while (*p == ',' || *p == ' ' || *p == '\t')
++            p++;
++        for (e = p; *e && *e != ',' && *e != ' ' && *e != '\t'; e++)
++            ;
++        if ((size_t)(e - p) == blen && blen && _strnicmp(p, base, blen) == 0)
++            return 1;
++        p = e;
++    }
++    return 0;
++}
++
+ static int open_movie(uint32_t source_va, int replacement_only, uint32_t *width,
+                       uint32_t *height)
+ {
+@@ -383,6 +416,16 @@
+     f = NULL;
+     have_xmv = xbox_translate_path(path, host, MAX_PATH * 2) && (f = xmv_fopen(host)) != NULL &&
+                xmv_open_file(&m->dm, f) == 0;
++    if (movie_skipped(path)) {
++        *width = have_xmv && m->dm.width ? m->dm.width : 640u;
++        *height = have_xmv && m->dm.height ? m->dm.height : 480u;
++        xmv_close(&m->dm);
++        m->skip = 1;
++        m->used = 1;
++        fprintf(stderr, "[XMV] %s is in skip_movies: skipped\n", path);
++        fflush(stderr);
++        return (int)(m - g_movies) + 1;
++    }
+     if (open_replacement(m, path)) {
+         *width = have_xmv && m->dm.width ? m->dm.width : 640u;
+         *height = have_xmv && m->dm.height ? m->dm.height : 480u;
+@@ -624,7 +667,7 @@
+     uint32_t now, decoded = 0, shown_pts = 0;
+     int got = 0;
+ 
+-    if (!m)
++    if (!m || m->skip)
+         return 2u;
+     if (!m->started)
+         xmv_play_start(handle);

@@ -1,0 +1,283 @@
+--- a/src/launcher/launcher_home.inc	2026-11-27 20:53:43
++++ b/src/launcher/launcher_home.inc	2026-11-27 20:53:43
+@@ -25,6 +25,12 @@
+  */
+ 
+ #include <math.h>
++#if defined(__APPLE__)
++#include <sys/sysctl.h>
++#endif
++#if !defined(_WIN32)
++#include <sys/statvfs.h>
++#endif
+ 
+ /* ------------------------------------------------------------- tokens */
+ 
+@@ -1111,8 +1117,191 @@
+              title, region, sha, launcher_title(), g_release_version);
+     if (lhost_copy(text))
+         h_say("Copied");
++}
++
++/* ---- a problem report: copied to the clipboard, never sent ---- */
++
++/* The game's own log, beside the game it built, if it has written one. */
++static int h_game_log(char *out, size_t n)
++{
++    FILE *f;
++
++    if (!g_release_exe[0] || !g_user_dir[0])
++        return 0;
++    snprintf(out, n, "%s/%s.log", g_user_dir, g_release_exe);
++    if (!(f = fopen(out, "rb")))
++        return 0;
++    fclose(f);
++    return 1;
++}
++
++static void h_sysctl_text(const char *name, char *out, size_t n)
++{
++    out[0] = '\0';
++#if defined(__APPLE__)
++    {
++        size_t len = n;
++        if (sysctlbyname(name, out, &len, NULL, 0) != 0)
++            out[0] = '\0';
++        out[n - 1] = '\0';
++    }
++#else
++    (void)name;
++#endif
++}
++
++/* What the report says about the machine: chip, memory, system, space. */
++static void h_report_machine(char *out, size_t n)
++{
++    char chip[96], os[32];
++    double gb = 0, free_gb = -1;
++
++    h_sysctl_text("machdep.cpu.brand_string", chip, sizeof chip);
++    h_sysctl_text("kern.osproductversion", os, sizeof os);
++#if defined(__APPLE__)
++    {
++        uint64_t mem = 0;
++        size_t len = sizeof mem;
++        if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) == 0)
++            gb = (double)mem / (1024.0 * 1024 * 1024);
++    }
++#endif
++#if !defined(_WIN32)
++    {
++        struct statvfs v;
++        const char *where = g_user_dir[0] ? g_user_dir : getenv("HOME");
++        if (where && statvfs(where, &v) == 0)
++            free_gb = (double)v.f_bavail * v.f_frsize / 1e9;
++    }
++#endif
++    char space[32];
++
++    if (free_gb < 0)
++        snprintf(space, sizeof space, "unknown");
++    else
++        snprintf(space, sizeof space, "%.1f GB", free_gb);
++    snprintf(out, n, "Mac: %s, %.0f GB memory, macOS %s\nFree space: %s\n",
++             chip[0] ? chip : "unknown", gb, os[0] ? os : "unknown", space);
+ }
+ 
++/* The last lines of a file, at most `max` lines and `cap` bytes. */
++static size_t h_tail(const char *path, char *out, size_t cap, int max)
++{
++    FILE *f = fopen(path, "rb");
++    long size, from;
++    size_t got, start = 0;
++    int lines = 0;
++
++    out[0] = '\0';
++    if (!f)
++        return 0;
++    fseek(f, 0, SEEK_END);
++    size = ftell(f);
++    from = size > (long)cap - 1 ? size - (long)cap + 1 : 0;
++    fseek(f, from, SEEK_SET);
++    got = fread(out, 1, cap - 1, f);
++    fclose(f);
++    out[got] = '\0';
++    if (from > 0) {                         /* start on a whole line */
++        char *nl = memchr(out, '\n', got);
++        start = nl ? (size_t)(nl - out) + 1 : 0;
++    }
++    if (got > start) {                      /* then keep the last `max` */
++        size_t i = got;
++        if (out[i - 1] == '\n') i--;
++        while (i > start) {
++            if (out[i - 1] == '\n' && ++lines >= max) break;
++            i--;
++        }
++        start = i;
++    }
++    memmove(out, out + start, got - start + 1);
++    return got - start;
++}
++
++/* Copy a report for an issue and open the project's issue page. The home
++ * folder's path is written as ~, so the report does not carry the name of
++ * the Mac's user. Nothing leaves the Mac unless the player pastes it. */
++static void h_report(const char *what, const char *log_path)
++{
++    static char text[24576], out[24576];
++    char machine[256], tail[16384], url[LAUNCHER_PATH];
++    const char *home = getenv("HOME"), *src, *name;
++    size_t hl = home ? strlen(home) : 0, o = 0;
++    int p = h_preset_now();
++
++    h_report_machine(machine, sizeof machine);
++    h_tail(log_path, tail, sizeof tail, 120);
++    name = strrchr(log_path, '/');
++    snprintf(text, sizeof text,
++             "**What happened:** %s\n\n```\n%s %s\n%s"
++             "Settings: %dx, widescreen %s, %s, HD textures %s\n"
++             "Log: %s (last lines)\n--\n%s\n```\n",
++             what, launcher_title(), g_release_version[0] ? g_release_version : "dev",
++             machine, g_settings.resolution_scale,
++#ifndef LAUNCHER_NO_WIDESCREEN
++             g_widescreen ? "on" : "off",
++#else
++             "n/a",
++#endif
++             p == HP_CUSTOM ? "Custom" : k_h_presets[p].name,
++             g_hd_ready ? "ready" : (g_hd_have ? "not downloaded" : "none"),
++             name ? name + 1 : log_path, tail[0] ? tail : "(empty or missing)");
++    for (src = text; *src && o + 2 < sizeof out; ) {
++        if (hl > 1 && !strncmp(src, home, hl)) {
++            out[o++] = '~';
++            src += hl;
++        } else {
++            out[o++] = *src++;
++        }
++    }
++    out[o] = '\0';
++    {   /* RECOMP_LAUNCHER_REPORT_TO=<file>: a test writes the report there */
++        const char *to = getenv("RECOMP_LAUNCHER_REPORT_TO");
++        FILE *f;
++        if (to && *to) {
++            if ((f = fopen(to, "wb")) != NULL) {
++                fputs(out, f);
++                fclose(f);
++            }
++            return;
++        }
++    }
++    if (!lhost_copy(out)) {
++        h_say("Couldn't copy the report");
++        return;
++    }
++    if (HOME_REPORT_URL[0]) {
++        size_t n = strlen(HOME_REPORT_URL);
++        snprintf(url, sizeof url, "%s%s", HOME_REPORT_URL,
++                 n > 7 && !strcmp(HOME_REPORT_URL + n - 7, "/issues") ? "/new" : "");
++        lhost_open_folder(url);
++        h_say("Report copied. Paste it into the page that opened.");
++    } else {
++        h_say("Report copied. Paste it into a report on the project's page.");
++    }
++}
++
++static void h_report_build(void)
++{
++    char what[160], log[LAUNCHER_PATH + 32];
++    int step = h_build_stage_failed >= 0 ? h_build_stage_failed : 2;
++
++    snprintf(what, sizeof what, "The build didn't finish (stopped while %s).",
++             k_h_steps_while[step]);
++    snprintf(log, sizeof log, "%s/build.log", g_user_dir);
++    h_report(what, log);
++}
++
++static void h_report_game(void)
++{
++    char log[LAUNCHER_PATH + 32];
++
++    if (!h_game_log(log, sizeof log))
++        snprintf(log, sizeof log, "%s/build.log", g_user_dir);
++    h_report("(Say what you were doing and what went wrong.)", log);
++}
++
+ /* The HD tile: what it says, and where it goes. */
+ static int h_hd_offer(void)
+ {
+@@ -1531,7 +1720,8 @@
+ 
+ static void h_draw_failed(void)
+ {
+-    HBtn b[2] = { { "Try again", NULL, HB_PRIMARY }, { "Show the log", NULL, HB_SECONDARY } };
++    HBtn b[3] = { { "Try again", NULL, HB_PRIMARY }, { "Report it", NULL, HB_SECONDARY },
++                  { "Show the log", NULL, HB_SECONDARY } };
+     char line[96];
+     int step = h_build_stage_failed >= 0 ? h_build_stage_failed : 2;
+     double sw;
+@@ -1545,7 +1735,10 @@
+     snprintf(line, sizeof line, "Stopped while %s", k_h_steps_while[step]);
+     sw = h_text_w(line, 20, 400) + 66 + 14;
+     h_step((H_W - (int)sw) / 2, 306, (int)sw, line, HST_FAILED);
+-    h_buttons(H_W / 2, 369, b, 2, 1.0);
++    h_buttons(H_W / 2, 369, b, 3, 1.0);
++    h_text(hr(0, 437, H_W, 23),
++           "Report it copies the details for a report. Nothing is sent by itself.", 17, 400,
++           HOME_MUTED_RGB, THEME_CENTRE);
+     h_hints_choose_back(1, 0);
+ }
+ 
+@@ -2171,6 +2364,7 @@
+     names[n] = ver; values[n] = NULL; kinds[n++] = 1;
+     names[n] = "Your saves"; values[n] = "Show in Finder"; kinds[n++] = 0;
+     if (g_release) {
++        names[n] = "Report a problem"; values[n] = "Copies the details"; kinds[n++] = 0;
+         names[n] = "Show the last session's log"; values[n] = NULL; kinds[n++] = 0;
+         names[n] = "Build the game again"; values[n] = NULL; kinds[n++] = 0;
+         names[n] = "Use a different disc"; values[n] = NULL; kinds[n++] = 0;
+@@ -2219,17 +2413,15 @@
+         else if (!recomp_config_user_dir(path, sizeof path))
+             return;
+         lhost_open_folder(path);
++    } else if (!strcmp(names[i], "Report a problem")) {
++        h_report_game();
+     } else if (!strcmp(names[i], "Show the last session's log")) {
+-        /* The game's own log beside it, else the build's. */
+-        FILE *f;
+-        snprintf(path, sizeof path, "%s.log", g_release_exe);
+-        f = g_release_exe[0] ? fopen(path, "rb") : NULL;
+-        if (f) {
+-            fclose(f);
++        /* The game's own log beside it (in the build folder), else the
++         * build's. */
++        if (h_game_log(path, sizeof path))
+             lhost_open_folder(path);
+-        } else {
++        else
+             h_open_log();
+-        }
+     } else if (!strcmp(names[i], "Build the game again")) {
+         if (g_source[0]) {
+             g_rel_moved = 0;
+@@ -2468,7 +2660,8 @@
+         break;
+     case HS_FAILED:
+         if (id == ID_BTN) { h_build_failed = 0; release_start_build(); }
+-        else if (id == ID_BTN + 1) h_open_log();
++        else if (id == ID_BTN + 1) h_report_build();
++        else if (id == ID_BTN + 2) h_open_log();
+         break;
+     case HS_GET_HD:
+         if (id == ID_BTN) h_hd_download();
+@@ -2917,7 +3110,11 @@
+ 
+     h_build_rows();
+     if (forced && *forced) {
++        const char *log = getenv("RECOMP_LAUNCHER_REPORT_LOG");
+         h_force(forced);
++        /* With RECOMP_LAUNCHER_REPORT_TO: the report for that log, as a test. */
++        if (getenv("RECOMP_LAUNCHER_REPORT_TO") && log && *log)
++            h_report("(test report)", log);
+         return;
+     }
+     if (g_release && g_user_dir[0]) {

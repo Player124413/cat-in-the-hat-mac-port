@@ -1,0 +1,43 @@
+diff --git a/tools/release/fetch_toolchain.py b/tools/release/fetch_toolchain.py
+index 594e226..13e0b47 100644
+--- a/tools/release/fetch_toolchain.py
++++ b/tools/release/fetch_toolchain.py
+@@ -171,6 +171,29 @@ def fetch(name, cache, plat):
+     return path
+ 
+ 
++def relabel_for_macos13(zig):
++    """zig 0.17's macOS binary (the wheel is tagged macosx_13_0) says it needs
++    macOS 15.0, while a release promises 13. Every libSystem function it
++    imports is from macOS 10.15 or earlier (checked against the SDK's
++    availability annotations, Nov 2026), so only the label is wrong: set its
++    minimum to 13.0 and sign it again, ad hoc (the release is signed properly
++    later). Making a release needs Xcode anyway, which brings vtool."""
++    sdk = subprocess.run(["xcrun", "--show-sdk-version"], capture_output=True,
++                         text=True).stdout.strip() or "13.0"
++    tmp = zig.with_name("zig.relabel")
++    r = subprocess.run(["xcrun", "vtool", "-set-build-version", "macos", "13.0", sdk,
++                        "-replace", "-output", str(tmp), str(zig)])
++    if r.returncode:
++        fail("cannot set zig's minimum macOS to 13.0 (xcrun vtool)")
++    tmp.replace(zig)
++    zig.chmod(0o755)
++    if subprocess.run(["codesign", "-s", "-", "-f", str(zig)]).returncode:
++        fail("cannot sign zig after setting its minimum macOS")
++    out = subprocess.run(["otool", "-l", str(zig)], capture_output=True, text=True).stdout
++    if "minos 13.0" not in out:
++        fail("zig still does not say macOS 13.0 after vtool")
++
++
+ def unzip_prefix(whl, prefix, dest):
+     """The files under `prefix` in a wheel, into dest, keeping their modes."""
+     with zipfile.ZipFile(whl) as z:
+@@ -215,6 +238,8 @@ def main():
+     for f in [tc / "zig" / f"zig{exe}", tc / "ninja" / "bin" / f"ninja{exe}",
+               *(tc / "cmake" / "bin").iterdir()]:
+         f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
++    if plat.startswith("macos"):
++        relabel_for_macos13(tc / "zig" / "zig")
+ 
+     (tc / "bin").mkdir(parents=True)
+     if windows:

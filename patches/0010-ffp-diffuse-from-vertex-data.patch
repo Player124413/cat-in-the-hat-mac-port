@@ -1,0 +1,125 @@
+--- a/src/d3d/d3d8_shaders.c	2026-11-25 13:09:38
++++ b/src/d3d/d3d8_shaders.c	2026-11-25 13:09:38
+@@ -18,6 +18,7 @@
+ 
+ #include "d3d8_internal.h"
+ #include "d3d8_fvf.h"
++#include "d3d8_vsh.h"
+ #include <string.h>
+ #include <stdio.h>
+ #include <math.h>
+@@ -50,6 +51,7 @@
+     "    float4x4 WorldViewInvTranspose;\n" /* inverse-transpose(world*view), for camera-space normals */
+     "    float4x4 TexMat[4];\n"             /* per-stage texture matrices */
+     "    uint4    TexCoordIndex;\n"         /* per-stage D3DTSS_TEXCOORDINDEX (TCI + set select) */
++    "    float4   DefaultDiffuse;\n"        /* register 3's current value, for a vertex without diffuse */
+     "};\n"
+     "\n"
+     "cbuffer LightingCB : register(b1) {\n"
+@@ -186,7 +188,7 @@
+     "        o.tex1 = input.tex1;\n"
+     "        o.tex2 = input.tex2;\n"
+     "        o.tex3 = input.tex3;\n"
+-    "        o.diffuse = (Flags & FLAG_HAS_DIFFUSE) ? input.diffuse.bgra : float4(1,1,1,1);\n"
++    "        o.diffuse = (Flags & FLAG_HAS_DIFFUSE) ? input.diffuse.bgra : DefaultDiffuse;\n"
+     "        if (Flags & FLAG_HAS_SPECULAR) o.specular = input.specular.bgra;\n"
+     "        return o;\n"
+     "    }\n"
+@@ -198,7 +200,7 @@
+     "    float3 nrmCam = float3(0, 0, 1);\n"
+     "\n"
+     "    // Vertex colors\n"
+-    "    float4 vertDiffuse = (Flags & FLAG_HAS_DIFFUSE) ? input.diffuse.bgra : float4(1,1,1,1);\n"
++    "    float4 vertDiffuse = (Flags & FLAG_HAS_DIFFUSE) ? input.diffuse.bgra : DefaultDiffuse;\n"
+     "    float4 vertSpecular = float4(0,0,0,0);\n"
+     "    if (Flags & FLAG_HAS_SPECULAR) vertSpecular = input.specular.bgra;\n"
+     "\n"
+@@ -641,6 +643,7 @@
+     float world_view_inv_transpose[16]; /* inverse-transpose(World*View) */
+     float tex_mat[4][16];        /* per-stage texture matrices (column-major) */
+     UINT  texcoord_index[4];     /* per-stage D3DTSS_TEXCOORDINDEX */
++    float default_diffuse[4];    /* a vertex without diffuse takes this (r, g, b, a) */
+ } VSTransformConstants;
+ 
+ /* VS lighting constant buffer layout (must match HLSL LightingCB) */
+@@ -1060,6 +1063,18 @@
+             }
+         }
+ 
++        /* A vertex without a diffuse colour takes the current value of
++         * input register 3, as the NV2A's fixed-function path does: the
++         * XDK's SetVertexShader sets it to white for such a format, and a
++         * title may then set it with SetVertexDataColor. The Cat in the
++         * Hat colours its save and load panels that way (FVF 0x104, no
++         * diffuse); drawn white until Nov 2026. White until set. */
++        if (d3d8_vsh_vertex_data_known(3)) {
++            d3d8_vsh_get_vertex_data(3, cb->default_diffuse);
++        } else {
++            cb->default_diffuse[0] = cb->default_diffuse[1] = 1.0f;
++            cb->default_diffuse[2] = cb->default_diffuse[3] = 1.0f;
++        }
+         if (fvf & D3DFVF_DIFFUSE) cb->flags |= 0x02;
+         if (fvf & D3DFVF_SPECULAR) cb->flags |= 0x04;
+         if (fvf & D3DFVF_NORMAL) cb->flags |= 0x08;
+--- a/src/d3d/d3d8_vsh.c	2026-11-25 13:09:38
++++ b/src/d3d/d3d8_vsh.c	2026-11-25 13:09:38
+@@ -64,6 +64,7 @@
+ static RhiBuffer     *g_vsh_vdata_cb;
+ static BOOL           g_vsh_vdata_dirty;
+ static uint16_t       g_vsh_vdata_fed;     /* the mask g_vsh_vdata.fed holds */
++static uint32_t       g_vsh_vdata_known;   /* registers ever given a value */
+ 
+ /* Constant registers (192 float4) */
+ static NV2AVSConstants g_vsh_constants;
+@@ -1993,6 +1994,7 @@
+ {
+     if (!value || reg < 0 || reg >= NV2A_VS_MAX_INPUTS)
+         return;
++    g_vsh_vdata_known |= 1u << reg;
+     if (memcmp(g_vsh_vdata.value[reg], value, sizeof(g_vsh_vdata.value[reg])) == 0)
+         return;
+     memcpy(g_vsh_vdata.value[reg], value, sizeof(g_vsh_vdata.value[reg]));
+@@ -2003,6 +2005,11 @@
+ {
+     if (value && reg >= 0 && reg < NV2A_VS_MAX_INPUTS)
+         memcpy(value, g_vsh_vdata.value[reg], sizeof(g_vsh_vdata.value[reg]));
++}
++
++BOOL d3d8_vsh_vertex_data_known(int reg)
++{
++    return reg >= 0 && reg < NV2A_VS_MAX_INPUTS && (g_vsh_vdata_known & (1u << reg));
+ }
+ 
+ void d3d8_vsh_clear_screenspace(void)
+--- a/src/d3d/d3d8_vsh.h	2026-11-25 13:09:38
++++ b/src/d3d/d3d8_vsh.h	2026-11-25 13:09:38
+@@ -240,6 +240,7 @@
+  */
+ void d3d8_vsh_set_vertex_data(int reg, const float value[4]);
+ void d3d8_vsh_get_vertex_data(int reg, float value[4]);
++BOOL d3d8_vsh_vertex_data_known(int reg);   /* ever set by SetVertexData* */
+ 
+ /**
+  * One stored program, by slot index (0 .. NV2A_VS_MAX_SLOTS-1): its handle,
+--- a/src/hle/hle_d3d8.c	2026-11-25 13:09:38
++++ b/src/hle/hle_d3d8.c	2026-11-25 13:09:38
+@@ -4390,8 +4390,18 @@
+     if (original_missing(hle_original_D3DDevice_SetVertexShader, "D3DDevice_SetVertexShader"))
+         HLE_RETURN(0x80004005u);
+     HLE_CALL_ORIGINAL(D3DDevice_SetVertexShader);
+-    if (g_shadow)
++    if (g_shadow) {
+         shadow_select_vertex_shader(handle, SHADOW_PROGRAM_SLOTS);
++        /* An FVF (bit 0 clear) without a diffuse colour: the XDK's body
++         * writes NV097_SET_VERTEX_DATA4UB(3) = 0xFFFFFFFF, so the vertices
++         * are white until the title says otherwise with SetVertexDataColor
++         * (read in The Cat in the Hat's XDK 5659 body, Nov 2026). The
++         * fixed-function path reads that value; see d3d8_shaders.c. */
++        if (!(handle & 1u) && !(handle & 0x40u)) {
++            static const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
++            host_vsh_set_vertex_data(3, white);
++        }
++    }
+ }
+ 
+ /* HRESULT D3DDevice_SelectVertexShader(DWORD Handle, DWORD Address)

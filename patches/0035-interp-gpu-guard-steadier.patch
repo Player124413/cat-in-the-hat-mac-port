@@ -1,0 +1,77 @@
+Frame interpolation: the GPU guard switches less often
+
+Hand play at the play/ settings (4x, frame_interp = 2, full screen) showed
+a flicker in the house's kitchen. Its log: the GPU guard (patch 0027) held
+and resumed the in-betweens up to 13 times in five seconds, because the
+kitchen's measured need sits around the hold line (13-17 ms against 15),
+and a single 8-frame window either side of it switched. The picture went
+between 120 and 60 frames a second every few frames, which shows as a
+flicker.
+
+Now a hold needs two windows over GPU_HOLD in a row (or one over 125% of
+the period); a hold lasts at least two seconds of title frames; and each
+time the in-betweens are held again within 30 s of coming back, that
+minimum doubles, up to 20 s. Thirty seconds of in-betweens drawn resets it.
+
+Checked: hall walk at the play/ settings (run guard1): at most 2 switches
+in any five seconds (ringC, same route before: up to 9; the player's log:
+up to 13), the title at 60 throughout. Not yet seen by hand. Shared
+runtime: needs the Windows TS2/BLiNX regression before upstream.
+
+--- a/src/hle/hle_d3d8_interp.c	2026-11-26 13:46:06
++++ b/src/hle/hle_d3d8_interp.c	2026-11-26 13:46:06
+@@ -214,7 +214,20 @@
+ #define GPU_WINDOW 8
+ #define GPU_HOLD   0.90
+ #define GPU_RESUME 0.78
++/* Where the GPU need sits near GPU_HOLD (the Cat in the Hat's kitchen at
++ * 4x), a window over it and the next under GPU_RESUME switched the
++ * in-betweens up to 13 times in five seconds, and the picture went between
++ * 120 and 60 every few frames, which shows as a flicker. So a hold needs two
++ * windows over GPU_HOLD in a row (or one far over), lasts at least
++ * g_gpu_min_hold title frames, and that minimum doubles, up to
++ * GPU_MAX_HOLD, each time the in-betweens are held again within
++ * GPU_SETTLE frames of coming back; GPU_SETTLE frames drawn resets it. */
++#define GPU_MIN_HOLD 120        /* title frames: two seconds */
++#define GPU_MAX_HOLD 1200
++#define GPU_SETTLE   1800
+ static int           g_gpu_guard = -1, g_gpu_hold;
++static unsigned      g_gpu_over, g_gpu_min_hold = GPU_MIN_HOLD;
++static unsigned long g_gpu_held_for, g_gpu_drawn_for = GPU_SETTLE;
+ static unsigned      g_gpu_frames;
+ static unsigned long g_gpu_redrawn, g_held_gpu, g_gpu_switches;
+ static double        g_gpu_ms, g_gpu_need_ms, g_gpu_need_max;
+@@ -1954,6 +1967,10 @@
+     if (!g_gpu_guard || rhi_gpu_time_take(&ms, &buffers) != 0)
+         return;
+     g_gpu_ms += ms;
++    if (g_gpu_hold)
++        g_gpu_held_for++;
++    else if (++g_gpu_drawn_for >= GPU_SETTLE)
++        g_gpu_min_hold = GPU_MIN_HOLD;
+     if (++g_gpu_frames < GPU_WINDOW)
+         return;
+     drawn = (double)g_gpu_frames + (double)g_gpu_redrawn;
+@@ -1962,11 +1979,20 @@
+     if (g_gpu_need_ms > g_gpu_need_max)
+         g_gpu_need_max = g_gpu_need_ms;
+     period_ms = 1000.0 / 60.0;
+-    if (!g_gpu_hold && g_gpu_need_ms > period_ms * GPU_HOLD) {
++    g_gpu_over = g_gpu_need_ms > period_ms * GPU_HOLD ? g_gpu_over + 1 : 0;
++    if (!g_gpu_hold && (g_gpu_over >= 2 || g_gpu_need_ms > period_ms * 1.25)) {
++        if (g_gpu_drawn_for < GPU_SETTLE) {
++            g_gpu_min_hold *= 2;
++            if (g_gpu_min_hold > GPU_MAX_HOLD)
++                g_gpu_min_hold = GPU_MAX_HOLD;
++        }
+         g_gpu_hold = 1;
++        g_gpu_held_for = 0;
+         g_gpu_switches++;
+-    } else if (g_gpu_hold && g_gpu_need_ms < period_ms * GPU_RESUME) {
++    } else if (g_gpu_hold && g_gpu_held_for >= g_gpu_min_hold &&
++               g_gpu_need_ms < period_ms * GPU_RESUME) {
+         g_gpu_hold = 0;
++        g_gpu_drawn_for = 0;
+         g_gpu_switches++;
+     }
+     g_gpu_ms = 0.0;

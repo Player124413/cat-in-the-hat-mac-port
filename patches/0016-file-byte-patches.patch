@@ -1,0 +1,225 @@
+diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
+index f9f8377..0baea6a 100644
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -607,6 +607,14 @@ void xbox_fold_host_path_case(char *host_path, size_t from);
+  * hooks read at start-up. */
+ int xbox_mods_find(const char *rel, char *out, size_t n);
+ 
++/* Byte patch applied whenever the title reads the file whose host path ends
++ * with path_suffix ('/' separated, any case): the len bytes at offset become
++ * repl wherever they still read as orig (kernel_file.c). For a title project's
++ * small fixes to its data, such as a line of text; len at most 256, 32 patches.
++ * 1 when registered. */
++int xbox_file_patch_add(const char *path_suffix, unsigned long long offset,
++                        const void *orig, const void *repl, unsigned len);
++
+ /* The RECOMP_MODS folders, for a title that stacks what every mod holds:
+  * how many, and the i-th one's host path (0 is the first, which wins; NULL
+  * past the end). */
+diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
+index 9229a7a..c8a359f 100644
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -182,6 +182,93 @@ static int device_image_is_fatx(const char *path)
+ }
+ #endif
+ 
++/* Byte patches applied as a title reads its files (xbox_file_patch_add).
++ * A title registers "these bytes at this offset of this file become those";
++ * each read that covers part of a patch has that part replaced, and only
++ * where the bytes read are still the original ones, so a different disc or a
++ * modded file is left alone. For changes too small to justify a replacement
++ * file, such as a line of a title's text. */
++typedef struct {
++    char           suffix[96];   /* end of the host path, '/' separated, any case */
++    unsigned long long offset;
++    unsigned       len;
++    unsigned char  orig[256], repl[256];
++    unsigned       applied;
++} FilePatch;
++
++static FilePatch g_file_patches[32];
++static int       g_file_patch_count;
++
++int xbox_file_patch_add(const char *path_suffix, unsigned long long offset,
++                        const void *orig, const void *repl, unsigned len)
++{
++    FilePatch *fp;
++
++    if (!path_suffix || !orig || !repl || !len || len > sizeof fp->orig ||
++        strlen(path_suffix) >= sizeof fp->suffix ||
++        g_file_patch_count == (int)(sizeof g_file_patches / sizeof g_file_patches[0]))
++        return 0;
++    fp = &g_file_patches[g_file_patch_count++];
++    snprintf(fp->suffix, sizeof fp->suffix, "%s", path_suffix);
++    fp->offset = offset;
++    fp->len = len;
++    fp->applied = 0;
++    memcpy(fp->orig, orig, len);
++    memcpy(fp->repl, repl, len);
++    return 1;
++}
++
++static int path_ends_with(const char *path, const char *suffix)
++{
++    size_t lp = strlen(path), ls = strlen(suffix), i;
++
++    if (ls > lp)
++        return 0;
++    path += lp - ls;
++    for (i = 0; i < ls; i++) {
++        char a = path[i] == '\\' ? '/' : path[i], b = suffix[i] == '\\' ? '/' : suffix[i];
++
++        if (tolower((unsigned char)a) != tolower((unsigned char)b))
++            return 0;
++    }
++    return lp == ls || path[-1] == '/' || path[-1] == '\\';
++}
++
++/* `n` bytes read from `path` at file offset `at` into buf. */
++static void file_patches_apply(const char *path, unsigned long long at,
++                               unsigned char *buf, unsigned long long n)
++{
++    int i;
++
++    if (!g_file_patch_count || !path || !buf || !n)
++        return;
++    for (i = 0; i < g_file_patch_count; i++) {
++        FilePatch *fp = &g_file_patches[i];
++        unsigned long long lo, hi;
++
++        if (fp->offset >= at + n || fp->offset + fp->len <= at)
++            continue;
++        if (!path_ends_with(path, fp->suffix))
++            continue;
++        lo = fp->offset > at ? fp->offset : at;
++        hi = fp->offset + fp->len < at + n ? fp->offset + fp->len : at + n;
++        if (memcmp(buf + (lo - at), fp->orig + (lo - fp->offset), (size_t)(hi - lo)) != 0) {
++            if (!fp->applied) {
++                fprintf(stderr, "[FILE] patch at 0x%llx of %s: the bytes differ from the "
++                        "expected ones, left as read\n", fp->offset, fp->suffix);
++                fp->applied = 1;
++            }
++            continue;
++        }
++        memcpy(buf + (lo - at), fp->repl + (lo - fp->offset), (size_t)(hi - lo));
++        if (!fp->applied) {
++            fprintf(stderr, "[FILE] patched %u byte(s) at 0x%llx of %s\n",
++                    fp->len, fp->offset, fp->suffix);
++            fp->applied = 1;
++        }
++    }
++}
++
+ /* ======================================================================== */
+ #if defined(_WIN32)
+ /* ====================  Win32 backend  =================================== */
+@@ -497,6 +584,22 @@ NTSTATUS __stdcall xbox_NtReadFile(
+     }
+ 
+     if (result || GetLastError() == ERROR_HANDLE_EOF) {
++        if (bytes_read && g_file_patch_count) {
++            char path[MAX_PATH];
++            LARGE_INTEGER zero, pos;
++            unsigned long long at;
++
++            zero.QuadPart = 0;
++            if (ByteOffset && ByteOffset->QuadPart >= 0)
++                at = (unsigned long long)ByteOffset->QuadPart;
++            else if (SetFilePointerEx(FileHandle, zero, &pos, FILE_CURRENT))
++                at = (unsigned long long)pos.QuadPart - bytes_read;
++            else
++                at = ~0ull;
++            if (at != ~0ull &&
++                GetFinalPathNameByHandleA(FileHandle, path, sizeof path, 0) - 1u < sizeof path - 1u)
++                file_patches_apply(path, at, (unsigned char *)Buffer, bytes_read);
++        }
+         IoStatusBlock->Information = bytes_read;
+         if (bytes_read == 0 && Length > 0) {
+             IoStatusBlock->Status = STATUS_END_OF_FILE;
+@@ -1469,7 +1572,11 @@ NTSTATUS __stdcall xbox_NtReadFile(
+     if (ByteOffset && ByteOffset->QuadPart >= 0)
+         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
+ 
++    off_t at = g_file_patch_count ? lseek(fd, 0, SEEK_CUR) : 0;
+     ssize_t n = read(fd, Buffer, Length);
++    if (n > 0 && g_file_patch_count && at >= 0)
++        file_patches_apply(w32_handle_path(FileHandle), (unsigned long long)at,
++                           (unsigned char *)Buffer, (unsigned long long)n);
+     if (n < 0) {
+         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
+         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+@@ -1487,6 +1594,62 @@ NTSTATUS __stdcall xbox_NtReadFile(
+     return STATUS_SUCCESS;
+ }
+ 
++/* Empty `dir` (not the folder itself), depth first. */
++static void empty_host_dir(const char *dir, int depth)
++{
++    DIR *d;
++    struct dirent *e;
++    char p[MAX_PATH];
++    struct stat st;
++
++    if (depth > 8 || !(d = opendir(dir)))
++        return;
++    while ((e = readdir(d)) != NULL) {
++        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
++            continue;
++        if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p)
++            continue;
++        if (lstat(p, &st) != 0)
++            continue;
++        if (S_ISDIR(st.st_mode)) {
++            empty_host_dir(p, depth + 1);
++            rmdir(p);
++        } else {
++            unlink(p);
++        }
++    }
++    closedir(d);
++}
++
++/* A cache partition the title has just formatted. XAPI's utility-drive mount
++ * formats one of Partition3-5 by writing a FATX superblock at its start, and
++ * on the console that leaves the drive empty. Here the format lands in the
++ * partition image, but the drive's files (Z:) are a folder of their own
++ * (kernel_path.c: <save_dir>/Cache/<title id>), which kept the last session's
++ * files. The Cat in the Hat then failed to create Z:\Clock.xwb (it creates
++ * with FILE_CREATE, so an old copy is a collision) and showed its "problem
++ * with the disc" screen. So the format empties that folder too. */
++static void cache_format_seen(HANDLE h, const void *buf, ULONG len, LONGLONG offset)
++{
++    const char *img = w32_handle_path(h);
++    const char *base;
++    char dir[MAX_PATH];
++
++    if (offset != 0 || len < 12u || !buf || !img)
++        return;
++    if (!fatx_superblock_spc((const unsigned char *)buf))
++        return;
++    base = strrchr(img, '/');
++    base = base ? base + 1 : img;
++    if (strcmp(base, "Partition3.img") != 0 && strcmp(base, "Partition4.img") != 0 &&
++        strcmp(base, "Partition5.img") != 0)
++        return;
++    if (!xbox_translate_path("Z:\\", dir, sizeof dir) || !dir[0])
++        return;
++    empty_host_dir(dir, 0);
++    fprintf(stderr, "  [FILE] %s formatted: emptied the cache drive %s\n", base, dir);
++}
++
+ NTSTATUS __stdcall xbox_NtWriteFile(
+     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
+     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
+@@ -1496,6 +1659,9 @@ NTSTATUS __stdcall xbox_NtWriteFile(
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (ByteOffset)
++        cache_format_seen(FileHandle, Buffer, Length, ByteOffset->QuadPart);
++
+     int fd = w32_handle_fd(FileHandle);
+     if (fd < 0) {
+         IoStatusBlock->Status = STATUS_INVALID_HANDLE;

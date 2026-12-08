@@ -1,0 +1,351 @@
+diff --git a/src/hle/hle_dsound.c b/src/hle/hle_dsound.c
+index 3d82557..48b0214 100644
+--- a/src/hle/hle_dsound.c
++++ b/src/hle/hle_dsound.c
+@@ -275,6 +275,15 @@ static uint32_t setting(uint32_t iface, uint32_t offset)
+     return HLE_MEM32(object + offset);
+ }
+ 
++/* The voice settings object itself, the one setting() reads voice fields
++ * from; 0 if not readable. */
++static uint32_t voice_settings(uint32_t iface)
++{
++    if (!guest_readable(iface - 0x0Cu, 4u))
++        return 0u;
++    return HLE_MEM32(iface - 0x0Cu);
++}
++
+ static uint32_t slot_of(const Buffer *b) { return (uint32_t)(b - g_buffers); }
+ static int play_log(void);       /* RECOMP_DSOUND_PLAY_LOG, with stop() */
+ 
+@@ -662,7 +671,7 @@ static void pump(Buffer *b, uint64_t now)
+         int has_multi = hle_ds3d_envelope(b->iface, 1u, multi) && multi[EGD_MODE] != 0u;
+         float doppler = 1.0f;
+ 
+-        if (hle_ds3d_mix(b->iface, channels, volume, has_multi, &mix, &route)) {
++        if (hle_ds3d_mix(b->iface, channels, volume, has_multi, &mix, &route, voice_settings(b->iface))) {
+             /* Submitted at its own rate; the mix's ratio plays it at the
+              * model's, so a rate change never restarts the host voice. */
+             doppler = mix.ratio;
+@@ -995,7 +1004,7 @@ static void mixins_service(uint64_t now)
+         int32_t volume = (int32_t)setting(keys[i], SET_VOLUME);
+         RecompAudioMix mix;
+         if (channels < 1u || channels > 2u) channels = 2u;
+-        if (!hle_ds3d_mix(keys[i], channels, volume, 1, &mix, &route))
++        if (!hle_ds3d_mix(keys[i], channels, volume, 1, &mix, &route, voice_settings(keys[i])))
+             continue;
+         for (k = 0; k < 32u; k++)
+             if (told[k].key == keys[i]) break;
+diff --git a/src/hle/hle_dsound_3d.c b/src/hle/hle_dsound_3d.c
+index c1cfa9c..677a35b 100644
+--- a/src/hle/hle_dsound_3d.c
++++ b/src/hle/hle_dsound_3d.c
+@@ -211,6 +211,96 @@ static float as_float(uint32_t bits)
+ 
+ static float arg_float(int i) { return as_float(HLE_ARG(i)); }
+ 
++/* 3D voice data: a title (or XACT, on its behalf) that runs the 3D maths on
++ * the CPU with IDirectSound3DCalculator_Calculate3D hands the result to the
++ * voice with Set3DVoiceData and turns it on with Use3DVoiceData. Nothing of
++ * the 3D model here is used then: the voice has no position, and every one
++ * of its sounds would play at full level, whatever the distance. Read from
++ * The Cat in the Hat's DSOUND (XDK 5659), CDirectSoundVoice_Set3DVoiceData
++ * (0x0019F243) and the mix-bin volume calculation under
++ * CMcpxVoiceClient_Commit3dSettings (0x001A56EA):
++ *
++ *   settings +0x08  bit 24 (byte +0x0B bit 0): Use3DVoiceData(TRUE)
++ *   settings +0x1C  the voice's volume, headroom taken off
++ *   settings +0x24  mix bins in all; per channel, count / channels, in order
++ *   settings +0x28  the bins, a byte each
++ *   settings +0x30  each bin's volume, indexed by bin (32 of them)
++ *   settings +0xB8  -> the voice data: hundredths of a dB, from +4
++ *     +04 distance  +08 cone        (base = both, kept in -10000..0)
++ *     +0C front     +10 rear        +14 front extra  +18 centre extra
++ *     +1C I3DL2 direct              +20 I3DL2 room
++ *
++ * and per bin, on top of the bin's own volume and the voice's:
++ *   bin 2 (centre)          I3DL2 direct + centre extra + front + base
++ *   bins 0, 1, 3-5, 11+     base
++ *   bins 6, 7 (XTLK front)  I3DL2 direct + front extra + front + base
++ *   bins 8, 9 (XTLK back)   I3DL2 direct + rear + base
++ *   bin 10 (I3DL2 send)     I3DL2 room + base
++ * each sum kept in -10000..0. The chip's HRTF, which pans the XTLK bins left
++ * and right, is not run here: those play centred. Off unless
++ * RECOMP_DS3D_VOICE_DATA=1, because the layout is one XDK's and the flag byte
++ * may mean something else in another's. */
++typedef struct GuestVoiceData {
++    uint32_t count;                 /* bins in all */
++    uint8_t bins[MAX_BINS];
++    int32_t bin_volume[MAX_BINS];   /* in the order of bins[] */
++    int32_t base, front, rear, centre, room;
++} GuestVoiceData;
++
++static int voice_data_on(void)
++{
++    static int on = -1;
++    if (on < 0)
++        on = xbox_EnvSwitch("RECOMP_DS3D_VOICE_DATA", 0);
++    return on;
++}
++
++static int32_t clamp_atten(int64_t v)
++{
++    return v < -10000 ? -10000 : v > 0 ? 0 : (int32_t)v;
++}
++
++static int guest_voice_data(uint32_t settings, GuestVoiceData *g)
++{
++    uint32_t data, count, k;
++    int32_t d[9];
++
++    if (!settings || !voice_data_on() || !guest_readable(settings, 0xBCu))
++        return 0;
++    if (!((HLE_MEM32(settings + 0x08u) >> 24) & 1u))
++        return 0;
++    data = HLE_MEM32(settings + 0xB8u);
++    if (!data || !guest_readable(data, 0x24u))
++        return 0;
++    for (k = 1; k < 9; k++)
++        d[k] = (int32_t)HLE_MEM32(data + 4u * k);
++    g->base = clamp_atten((int64_t)d[1] + d[2]);
++    g->front = clamp_atten((int64_t)d[7] + d[5] + d[3] + g->base);
++    g->rear = clamp_atten((int64_t)d[7] + d[4] + g->base);
++    g->centre = clamp_atten((int64_t)d[7] + d[6] + d[3] + g->base);
++    g->room = clamp_atten((int64_t)d[8] + g->base);
++    count = HLE_MEM32(settings + 0x24u);
++    if (count > MAX_BINS)
++        count = MAX_BINS;
++    g->count = count;
++    for (k = 0; k < count; k++) {
++        g->bins[k] = (uint8_t)((HLE_MEM32(settings + 0x28u + (k & ~3u)) >> (8u * (k & 3u))) % BIN_COUNT);
++        g->bin_volume[k] = (int32_t)HLE_MEM32(settings + 0x30u + 4u * g->bins[k]);
++    }
++    return 1;
++}
++
++/* The voice data's attenuation for one bin, as the comment above lays out. */
++static int32_t voice_data_atten(const GuestVoiceData *g, uint32_t bin)
++{
++    if (bin == 2u) return g->centre;
++    if (bin <= 5u) return g->base;
++    if (bin <= 7u) return g->front;
++    if (bin <= 9u) return g->rear;
++    if (bin == BIN_I3DL2) return g->room;
++    return g->base;
++}
++
+ static Vec3 guest_vec(uint32_t va)
+ {
+     Vec3 v;
+@@ -377,8 +467,10 @@ static int speaker_of(uint32_t bin)
+ }
+ 
+ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int force,
+-                 RecompAudioMix *mix, uint32_t *route)
++                 RecompAudioMix *mix, uint32_t *route, uint32_t settings)
+ {
++    GuestVoiceData gvd;
++    int use_vd;
+     static Voice none;              /* a voice nothing was said about */
+     Voice *v;
+     float (*levels)[RECOMP_SPEAKERS] = mix->levels;
+@@ -393,6 +485,9 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+ 
+     if (!enabled() || channels < 1u || channels > 2u)
+         return 0;
++    use_vd = guest_voice_data(settings, &gvd);
++    if (use_vd)
++        force = 1;                  /* the title has said where it is heard */
+     lock();
+     v = find(key);
+     if (!v || (!v->is3d && !v->bins_set && !v->i3dl2_set && !v->filter_mode && !v->output &&
+@@ -408,7 +503,9 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+     }
+     memset(mix, 0, sizeof *mix);
+     *route = v->output;
+-    three_d = v->is3d && v->now.mode != DS3DMODE_DISABLE;
++    /* With voice data the title has done the 3D itself; doing it again here
++     * from a position it never gave would count the distance twice. */
++    three_d = !use_vd && v->is3d && v->now.mode != DS3DMODE_DISABLE;
+ 
+     if (three_d) {
+         const Ds3dBuffer *b = &v->now;
+@@ -437,7 +534,13 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+         }
+     }
+ 
+-    if (v->bins_set) {
++    if (use_vd && gvd.count) {
++        count = gvd.count;
++        for (k = 0; k < count; k++) {
++            bins[k] = gvd.bins[k];
++            vols[k] = gvd.bin_volume[k];
++        }
++    } else if (v->bins_set) {
+         count = v->bin_count;
+         for (k = 0; k < count; k++) {
+             bins[k] = v->bins[k];
+@@ -459,6 +562,14 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+         int32_t atten = vols[k] > 0 ? 0 : vols[k];
+         float gain;
+ 
++        if (use_vd) {
++            /* DirectSound gives each channel a run of count / channels bins,
++             * in order (0x001A56EA), not alternate ones. */
++            if (channels == 2u && gvd.count)
++                c = k >= (gvd.count + 1u) / 2u ? 1u : 0u;
++            atten += voice_data_atten(&gvd, bin);
++        }
++
+         if (bin == BIN_I3DL2) {
+             /* The send into the room: the bin's level, the 3D distance and
+              * cone (the XDK adds them to this bin as to the speakers), and
+@@ -494,7 +605,8 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+         /* Heard only through effects this runtime does not run: play it dry on
+          * the front speakers rather than not at all. */
+         static int said;
+-        float gain = three_d ? powf(10.0f, (float)(dist + cone) / 2000.0f) : 1.0f;
++        float gain = three_d ? powf(10.0f, (float)(dist + cone) / 2000.0f)
++                   : use_vd ? powf(10.0f, (float)gvd.base / 2000.0f) : 1.0f;
+         if (!said++)
+             fprintf(stderr, "[DS3D] voice %08X is routed only to effect sends, "
+                     "which are not run; playing it on the front speakers\n", key);
+@@ -513,6 +625,9 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+                 v->now.curve ? v->now.curve_points : 0u, cone,
+                 (double)ear_left, (double)ear_right, (double)ratio, voice_volume,
+                 v->output, v->mixin ? " (a mix-in)" : "", count);
++        if (use_vd)
++            fprintf(stderr, " [voice data: base %d front %d rear %d centre %d room %d]",
++                    gvd.base, gvd.front, gvd.rear, gvd.centre, gvd.room);
+         for (k = 0; k < count; k++)
+             fprintf(stderr, " %u@%d", bins[k], vols[k]);
+         fprintf(stderr, " -> L %.2f R %.2f C %.2f BL %.2f BR %.2f\n",
+diff --git a/src/hle/hle_dsound_3d.h b/src/hle/hle_dsound_3d.h
+index b0e68b8..c86bf83 100644
+--- a/src/hle/hle_dsound_3d.h
++++ b/src/hle/hle_dsound_3d.h
+@@ -22,7 +22,13 @@
+  * file existed. `force` computes the default mix instead (a mix-in buffer's
+  * own submix needs one whatever was said). */
+ int hle_ds3d_mix(uint32_t voice, uint32_t channels, int32_t voice_volume, int force,
+-                 RecompAudioMix *mix, uint32_t *route);
++                 RecompAudioMix *mix, uint32_t *route, uint32_t settings);
++/* `settings` is the guest's voice settings object (the record SetVolume,
++ * SetMixBins and Set3DVoiceData write; 0 if not known). With
++ * RECOMP_DS3D_VOICE_DATA on, a voice the title has told to use 3D voice data
++ * (Use3DVoiceData) takes its mix bins, their volumes and the distance, cone
++ * and directional attenuation from there, as DirectSound programs the chip
++ * from it. See guest_voice_data in hle_dsound_3d.c. */
+ 
+ /* The mix-in buffers (DSBCAPS_MIXIN) that exist: up to `max` interface
+  * pointers into `keys`; returns how many. */
+diff --git a/src/hle/hle_dsound_stream.c b/src/hle/hle_dsound_stream.c
+index d80ad88..9a08c73 100644
+--- a/src/hle/hle_dsound_stream.c
++++ b/src/hle/hle_dsound_stream.c
+@@ -255,6 +255,15 @@ static int guest_readable(uint32_t va, uint32_t bytes)
+  * APU paths measure the same). The raw value is the fallback while the
+  * object is not known or the field does not read as a volume with headroom
+  * taken off. The offsets are XDK 4721's; the APU path needs none of this. */
++/* The stream's voice settings object, as stream_volume reads it; 0 if not
++ * known. */
++static uint32_t stream_settings(const Stream *s)
++{
++    if (!s->object || !guest_readable(s->object + 0x14u, 4u))
++        return 0u;
++    return HLE_MEM32(s->object + 0x14u);
++}
++
+ static int32_t stream_volume(Stream *s)
+ {
+     uint32_t settings;
+@@ -655,7 +664,8 @@ static void pump(Stream *s, uint64_t now)
+              * submitted however fast it plays. */
+             RecompAudioMix mix;
+             uint32_t route = 0u;
+-            if (hle_ds3d_mix(s->iface, s->channels, stream_volume(s), 0, &mix, &route)) {
++            if (hle_ds3d_mix(s->iface, s->channels, stream_volume(s), 0, &mix, &route,
++                             stream_settings(s))) {
+                 uint32_t asked = hle_ds3d_stream_frequency(s->iface);
+                 mix.ratio *= asked ? (float)asked / (float)s->rate : 1.0f;
+                 recomp_audio_output_set_mix(slot_of(s), &mix);
+@@ -892,6 +902,7 @@ static void record_stream(uint32_t iface, uint32_t desc)
+ HLE_ORIGINAL(DirectSoundCreateStream);
+ HLE_ORIGINAL(CDirectSound_CreateSoundStream);
+ HLE_ORIGINAL(CDirectSoundStream_SetVolume);
++HLE_ORIGINAL(CDirectSoundStream_SetFormat);
+ HLE_ORIGINAL(CDirectSoundStream_Release);
+ 
+ /* Set by the inner CDirectSound_CreateSoundStream, so the outer
+@@ -1268,3 +1279,71 @@ HLE_EXPORT(CDirectSoundStream_SetVolume)
+     }
+     HLE_RETURN(DS_OK);
+ }
++
++/* HRESULT CDirectSoundStream::SetFormat(this, LPCWAVEFORMATEX).
++ *
++ * XACT makes its streams once, in one format, and gives each the format of
++ * the wave it is about to play with SetFormat. The Cat in the Hat (XDK 5659)
++ * makes its streams 2 ch 48 kHz, and its speech and level effects are 1 ch
++ * 44.1 kHz PCM: kept at the creation format, every line of dialogue played
++ * as stereo at 48 kHz, 2.2 times too fast and an octave up, and the level's
++ * effects with it. The original still runs, so the title's own voice
++ * settings change as on the console; here the model takes the new format
++ * from the next byte on. The bytes already counted stay counted -- the
++ * clock is rebased at the old rate first -- and the host voice starts again
++ * in the new format, as at a flush. */
++static void apply_format(Stream *s, uint32_t wfx)
++{
++    uint32_t tag = HLE_MEM32(wfx) & 0xFFFFu, channels = HLE_MEM32(wfx) >> 16;
++    uint32_t rate = HLE_MEM32(wfx + 4u);
++    uint32_t align = HLE_MEM32(wfx + 12u) & 0xFFFFu, bits = HLE_MEM32(wfx + 12u) >> 16;
++    uint64_t now = now_ms();
++    static int said;
++
++    if (tag == s->tag && channels == s->channels && rate == s->rate && bits == s->bits &&
++        align == s->align)
++        return;
++    if (said < 24 || stream_log()) {
++        said++;
++        fprintf(stderr, "[DSOUND] stream %08X: SetFormat tag %04X %u ch %u Hz %u bit align %u "
++                "(was %u ch %u Hz %u bit)\n", s->iface, tag, channels, rate, bits, align,
++                s->channels, s->rate, s->bits);
++        fflush(stderr);
++    }
++    if (s->resumed_ms) {
++        s->consumed_base = consumed(s, now);
++        s->resumed_ms = s->paused ? 0u : now;
++    }
++    reset_voice(s);
++    s->play_origin = s->sent;
++    s->play_anchored = 0;
++    s->tag = tag;
++    s->channels = channels;
++    s->rate = rate;
++    s->bits = bits;
++    s->align = align;
++    s->output = s->channels >= 1u && s->channels <= 2u &&
++                s->rate >= 1000u && s->rate <= 200000u &&
++                ((s->tag == TAG_PCM && (s->bits == 8u || s->bits == 16u)) ||
++                 (s->tag == TAG_ADPCM && s->bits == 4u));
++}
++
++HLE_EXPORT(CDirectSoundStream_SetFormat)
++{
++    uint32_t object = HLE_ARG(0), wfx = HLE_ARG(1);
++    Stream *s;
++
++    stream_trace("SetFormat", object, wfx, 0u);
++    if (wfx && guest_readable(wfx, 16u)) {
++        lock();
++        s = find_by_object(object);
++        if (s)
++            apply_format(s, wfx);
++        unlock();
++    }
++    if (hle_original_CDirectSoundStream_SetFormat) {
++        HLE_CALL_ORIGINAL(CDirectSoundStream_SetFormat);
++        return;
++    }
++    HLE_RETURN(DS_OK);
++}

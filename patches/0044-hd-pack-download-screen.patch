@@ -1,0 +1,475 @@
+HD pack as a download: its own launcher screen, and movies from the pack
+
+Replaces the make-it-on-the-player's-Mac flow of 0043 (make_hd.py stays in
+tools/hd as a tool; the app no longer carries the upscaling kit).
+
+- launcher.c: a release whose hd/source.json names a url gets an HD screen
+  (REL_HD) once the game is built: "Get the HD textures and movies, one
+  download: <size>" with DOWNLOAD HD and PLAY NOW; then progress (bytes, per
+  cent, time left) with PLAY NOW and SETTINGS; then "HD is ready" and PLAY;
+  an error says why, with TRY AGAIN. It starts hd/get-hd.sh and reads
+  <user dir>/hd-status.json. With no url nothing is offered. The help line
+  under the settings rows wraps instead of being cut off.
+- kernel_path.c: without RECOMP_MODS, the hd folder beside the executable is
+  a mod folder when it has movies (hd/FMV/.movies), so the pack's FMV/*.mp4
+  replace the disc's movies; hd_textures = 0 leaves it unused.
+- host_sdl.c, launcher_sdl.c: RECOMP_WINDOW_ICON, the title's own icon for
+  the windows and the Dock (a release's icon.rgba).
+
+The port's side: tools/hd/get-hd.sh (curl with resume, SHA-256 check, unpack,
+one at a time), tools/hd/make-pack-archive.sh (the pack and movies this Mac
+plays with, as one zip with its size and checksum).
+
+Verified 2026-11-26 with release v0.4-test and the zip on this Mac as a
+file:// address: the four screens captured offscreen; the downloader started
+three times in a row installs once, cleanly; the game then plays the HD logo
+movie and loads the HD textures from the pack beside it. NOT verified: a real
+address over the internet, a slow or broken connection, clicking the buttons
+by hand. Shared code in the first three items.
+
+diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
+index c82e189..7291d18 100644
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -323,6 +323,25 @@ static void mods_init(void)
+     if (s && *s)
+         fprintf(stderr, "[MODS] more than %d folders in RECOMP_MODS; the rest are ignored\n",
+                 MOD_DIR_MAX);
++    /* Without the variable: the HD pack beside the executable, when it has
++     * movies (hd/FMV/<name>.mp4), as the texture pack is found there
++     * (hle_d3d8_texpack.c). hd_textures = 0 leaves both unused. */
++    if (!s_mod_count && !(env && *env) &&
++        recomp_config_bool("RECOMP_HD_TEXTURES", "hd_textures", 1)) {
++        char dir[MAX_PATH], probe[MAX_PATH + 8];
++        FILE *f;
++        if (host_exe_path(dir, sizeof dir - 8)) {
++            host_path_dirname(dir);
++            snprintf(probe, sizeof probe, "%s/hd/FMV/.movies", dir);
++            f = fopen(probe, "rb");
++            if (f) {
++                fclose(f);
++                snprintf(s_mod_dirs[0], MAX_PATH, "%s/hd", dir);
++                s_mod_count = 1;
++                fprintf(stderr, "[MODS] the HD pack beside the game: %s\n", s_mod_dirs[0]);
++            }
++        }
++    }
+     fflush(stderr);
+ }
+ 
+diff --git a/src/launcher/launcher.c b/src/launcher/launcher.c
+index 93f3619..26b0a5d 100644
+--- a/src/launcher/launcher.c
++++ b/src/launcher/launcher.c
+@@ -573,7 +573,9 @@ static char g_release_version[96];
+ static char g_user_dir[LAUNCHER_PATH];   /* where the builder builds it */
+ 
+ /* REL_DONE: built just now, and saying so until the player presses OK. */
+-typedef enum { REL_READY, REL_SETUP, REL_BUILDING, REL_DONE } RelState;
++/* REL_HD: built, and the release is making its HD pack: its own screen
++ * until the pack's first pass is done or the player goes on (hd_tick). */
++typedef enum { REL_READY, REL_SETUP, REL_BUILDING, REL_DONE, REL_HD } RelState;
+ static RelState g_rel = REL_READY;
+ static int    g_rel_stale;              /* built, but by an older release */
+ static int    g_rel_moved;              /* built, but its files have gone */
+@@ -1289,68 +1291,280 @@ static int settings_save(void)
+ 
+ /* ------------------------------------------------- the release's HD pack */
+ 
+-/* A release may carry hd/start-hd.sh: it makes the title's HD texture pack
+- * from the player's own disc, in the background, and leaves at once if the
+- * pack is done or being made (the port's tools/hd). The launcher starts it
+- * when the game is built and says how far it is from the pack's status.json
+- * (make_hd.py): one line above the footer, nothing to press. */
++/* A release may offer an HD pack: hd/source.json names where it is (url, its
++ * size and SHA-256) and hd/get-hd.sh downloads it, checks it and unpacks it
++ * as the game's hd folder, which the game uses by itself. The launcher shows
++ * it as a screen of its own (REL_HD) once the game is built: what it is and
++ * how big, one button to get it, then how far and how long, and Play at any
++ * time -- the download carries on while the game runs. get-hd.sh says where
++ * it is in <user dir>/hd-status.json. */
+ static char g_hd_line[160];
++static char g_hd_state[24], g_hd_error[160];
++static double g_hd_done, g_hd_total;    /* bytes */
++static long g_hd_eta;
++static int  g_hd_have;                  /* the release names a pack */
++static int  g_hd_ready;                 /* the pack is in place */
++static int  g_hd_skipped;               /* the player went on to the settings */
++static int  g_hd_sel;                   /* 0 the right-hand button, 1 the left */
++static int  do_play_from_hd;            /* set by the HD screen's Play */
++
++/* Defined with the tabs, below. */
++static double g_pulse;
++static int    g_pad_seen;
+ 
+-static long hd_num(const char *text, const char *key)
++static double hd_num(const char *text, const char *key)
+ {
+     char pat[48];
+     const char *p;
+ 
+     snprintf(pat, sizeof pat, "\"%s\":", key);
+     p = strstr(text, pat);
+-    return p ? strtol(p + strlen(pat), NULL, 10) : 0;
++    return p ? strtod(p + strlen(pat), NULL) : 0.0;
++}
++
++static void hd_size_text(double bytes, char *out, size_t n)
++{
++    if (bytes >= 1e9)
++        snprintf(out, n, "%.1f GB", bytes / 1e9);
++    else
++        snprintf(out, n, "%.0f MB", bytes / 1e6);
++}
++
++static void hd_start_download(void)
++{
++    char path[LAUNCHER_PATH + 64];
++
++    snprintf(path, sizeof path, "%s/hd/get-hd.sh", g_release_dir);
++    lhost_launch(path, g_release_dir);
++    snprintf(g_hd_state, sizeof g_hd_state, "downloading");
++    g_hd_done = 0.0;
++    g_hd_eta = 0;
+ }
+ 
+ static void hd_tick(void)
+ {
+-    static int started, wait;
+-    char path[LAUNCHER_PATH + 64], text[1024], state[24], level[48];
+-    long done, total, pct;
++    static int looked, wait;
++    char path[LAUNCHER_PATH + 64], text[1024], url[512];
+ 
+-    if (!g_release || g_rel != REL_READY)
++    if (!g_release || (g_rel != REL_READY && g_rel != REL_HD))
+         return;
+-    if (!started) {
+-        FILE *f;
+-        started = 1;
+-        snprintf(path, sizeof path, "%s/hd/start-hd.sh", g_release_dir);
+-        f = fopen(path, "rb");
+-        if (f) {
+-            fclose(f);
+-            lhost_launch(path, g_release_dir);
++    if (!looked) {
++        looked = 1;
++        snprintf(path, sizeof path, "%s/hd/source.json", g_release_dir);
++        if (read_small_file(path, text, sizeof text) &&
++            json_str(text, "url", url, sizeof url) && url[0]) {
++            g_hd_have = 1;
++            g_hd_total = hd_num(text, "bytes");
+         }
++        /* Asked before and put off: Play is the button under the hand. */
++        snprintf(path, sizeof path, "%s/hd-later", g_user_dir);
++        if (read_small_file(path, text, sizeof text))
++            g_hd_sel = 1;
+     }
++    if (!g_hd_have)
++        return;
+     if (wait-- > 0)
+         return;
+-    wait = 90;                                   /* a second and a half */
+-    snprintf(path, sizeof path, "%s/hd/status.json", g_user_dir);
+-    if (!read_small_file(path, text, sizeof text)) {
++    wait = 30;                                   /* twice a second */
++    snprintf(path, sizeof path, "%s/hd-status.json", g_user_dir);
++    if (read_small_file(path, text, sizeof text)) {
++        double total = hd_num(text, "total");
++        if (!json_str(text, "state", g_hd_state, sizeof g_hd_state))
++            g_hd_state[0] = '\0';
++        if (!json_str(text, "message", g_hd_error, sizeof g_hd_error))
++            g_hd_error[0] = '\0';
++        g_hd_done = hd_num(text, "done");
++        if (total > 0.0)
++            g_hd_total = total;
++        g_hd_eta = (long)hd_num(text, "eta");
++        g_hd_ready = !strcmp(g_hd_state, "done");
++    } else if (strcmp(g_hd_state, "downloading") != 0) {
++        g_hd_state[0] = '\0';                    /* not asked for yet */
++    }
++    /* A download left unfinished by an earlier session carries on. */
++    if (!strcmp(g_hd_state, "downloading") || !strcmp(g_hd_state, "unpacking")) {
++        static int resumed;
++        if (!resumed) {
++            resumed = 1;
++            snprintf(path, sizeof path, "%s/hd/get-hd.sh", g_release_dir);
++            lhost_launch(path, g_release_dir);   /* leaves at once if one is running */
++        }
++    }
++    if (g_rel == REL_READY && !g_hd_ready && !g_hd_skipped)
++        g_rel = REL_HD;
++
++    if (g_hd_ready || !g_hd_state[0])
+         g_hd_line[0] = '\0';
++    else if (!strcmp(g_hd_state, "downloading") && g_hd_total > 0.0)
++        snprintf(g_hd_line, sizeof g_hd_line, "Downloading HD textures and movies: %d%%.",
++                 (int)(g_hd_done * 100.0 / g_hd_total));
++    else if (!strcmp(g_hd_state, "unpacking"))
++        snprintf(g_hd_line, sizeof g_hd_line, "HD textures and movies: finishing.");
++    else
++        g_hd_line[0] = '\0';
++}
++
++static ThemeRect hd_left_rect(void)
++{
++    ThemeRect b;
++    b.w = 170; b.h = 42;
++    b.x = g_cw - 60 - 210 - 20 - b.w;
++    b.y = g_ch - 74;
++    return b;
++}
++
++static ThemeRect hd_right_rect(void)
++{
++    ThemeRect b;
++    b.w = 210; b.h = 42;
++    b.x = g_cw - 60 - b.w;
++    b.y = g_ch - 74;
++    return b;
++}
++
++/* What the two buttons are, by where the pack is: the right one is the one
++ * recommended. NULL: no such button. */
++static void hd_buttons(const char **right, const char **left)
++{
++    int busy = !strcmp(g_hd_state, "downloading") || !strcmp(g_hd_state, "unpacking");
++
++    if (g_hd_ready) {
++        *right = "PLAY";
++        *left = NULL;
++    } else if (busy) {
++        *right = "PLAY NOW";
++        *left = "SETTINGS";
++    } else if (!strcmp(g_hd_state, "error")) {
++        *right = "TRY AGAIN";
++        *left = "PLAY NOW";
++    } else {
++        *right = "DOWNLOAD HD";
++        *left = "PLAY NOW";
++    }
++}
++
++static void draw_hd(void)
++{
++    ThemeRect p, r, b;
++    char size[32], line[160], pct[16], eta[64];
++    const char *title, *body, *right, *left;
++    int downloading = !strcmp(g_hd_state, "downloading");
++    int unpacking = !strcmp(g_hd_state, "unpacking");
++    int failed = !strcmp(g_hd_state, "error");
++    double frac = g_hd_total > 0.0 ? g_hd_done / g_hd_total : 0.0;
++
++    hd_size_text(g_hd_total, size, sizeof size);
++    hd_buttons(&right, &left);
++    line[0] = pct[0] = eta[0] = '\0';
++    if (g_hd_ready) {
++        title = "HD is ready";
++        body = "The HD textures and movies are installed. The game uses them from now "
++               "on, with nothing to switch on.";
++        snprintf(line, sizeof line, "Installed");
++        snprintf(pct, sizeof pct, "100%%");
++        frac = 1.0;
++    } else if (downloading || unpacking) {
++        char got[32];
++        title = "Getting the HD textures and movies";
++        body = "You can play now: the game starts with its original textures and the "
++               "download carries on while you play. The HD version is used from the "
++               "next time you start the game after this finishes.";
++        hd_size_text(g_hd_done, got, sizeof got);
++        if (unpacking) {
++            snprintf(line, sizeof line, "Checking and installing");
++            frac = 1.0;
++        } else {
++            snprintf(line, sizeof line, "Downloading: %s of %s", got, size);
++        }
++        snprintf(pct, sizeof pct, "%d%%", (int)(frac * 100.0));
++        if (downloading && g_hd_eta >= 90)
++            snprintf(eta, sizeof eta, "About %ld minutes left", (g_hd_eta + 30) / 60);
++        else if (downloading && g_hd_eta > 0)
++            snprintf(eta, sizeof eta, "Less than a minute left");
++        else if (downloading)
++            snprintf(eta, sizeof eta, "Working out how long it will take");
++    } else if (failed) {
++        title = "The HD download did not finish";
++        body = g_hd_error[0] ? g_hd_error : "Something went wrong. Try again.";
++        snprintf(line, sizeof line, "Nothing was changed. What was downloaded so far is kept.");
++    } else {
++        title = "Get the HD textures and movies";
++        body = "Your game is ready to play.\n\n"
++               "There is also an HD version of its pictures: every texture four times "
++               "sharper, and the movies in high definition. It is one download and "
++               "installs itself. You can play while it downloads.";
++        snprintf(line, sizeof line, "One download: %s", size);
++    }
++
++#ifdef LAUNCHER_SHOWCASE
++    p.x = 60; p.y = 182; p.w = g_cw - 120; p.h = 380;   /* SETUP_PANEL_Y, defined below */
++#else
++    p.x = 60; p.y = 130; p.w = g_cw - 120; p.h = 380;
++#endif
++    theme_panel(p, 0.3);
++    r.x = p.x + 30; r.y = p.y + 26; r.w = p.w - 60; r.h = 28;
++    theme_text(r, title, 16, 700, failed ? THEME_TEXT : THEME_GREEN, THEME_LEFT);
++    r.y += 50; r.h = 24;
++    theme_text(r, line, 13, 700, THEME_TEXT, THEME_LEFT);
++    if (pct[0])
++        theme_text(r, pct, 13, 700, THEME_TEXT, THEME_RIGHT);
++    r.y += 40;
++    if (pct[0]) {
++        b.x = r.x; b.y = r.y; b.w = r.w; b.h = 16;
++        theme_bar(b, frac, g_hd_ready ? -1.0 : g_pulse * 2.0);
++        r.y += 28;
++        if (eta[0]) {
++            r.h = 22;
++            theme_text(r, eta, 12, 400, THEME_TEXT_DIM, THEME_LEFT);
++        }
++        r.y += 36;
++    }
++    r.h = 170;
++    theme_text_wrapped(r, body, 12, THEME_TEXT);
++
++    r.x = 60; r.y = g_ch - 44; r.w = g_cw - 560; r.h = 24;
++    theme_text(r, !left ? (g_pad_seen ? "A  Play" : "Enter  Play")
++                  : g_pad_seen ? "A  Choose      Left Right  Move"
++                               : "Enter  Choose      Left Right  Move",
++               11, 400, THEME_TEXT_DIM, THEME_LEFT);
++    if (left) {
++        b = hd_left_rect();
++        theme_panel(b, g_hd_sel == 1 ? 0.9 : 0.3);
++        theme_text(b, left, 13, 700, THEME_TEXT, THEME_CENTRE);
++    }
++    b = hd_right_rect();
++    theme_panel(b, !left || g_hd_sel == 0 ? 0.9 : 0.3);
++    theme_text(b, right, 13, 700, THEME_TEXT, THEME_CENTRE);
++}
++
++/* A button of the HD screen pressed: 0 the right one, 1 the left. */
++static void hd_choose(int which)
++{
++    const char *right, *left;
++    const char *what;
++
++    hd_buttons(&right, &left);
++    what = which == 0 || !left ? right : left;
++    if (!strcmp(what, "DOWNLOAD HD") || !strcmp(what, "TRY AGAIN")) {
++        hd_start_download();
++        g_hd_sel = 0;
+         return;
+     }
+-    if (!json_str(text, "state", state, sizeof state))
+-        state[0] = '\0';
+-    if (!json_str(text, "level", level, sizeof level))
+-        level[0] = '\0';
+-    done = hd_num(text, "done");
+-    total = hd_num(text, "total");
+-    pct = total > 0 ? done * 100 / total : 0;
+-    if (!strcmp(state, "done"))
+-        snprintf(g_hd_line, sizeof g_hd_line, "HD textures are ready.");
+-    else if (!strcmp(state, "paused"))
+-        snprintf(g_hd_line, sizeof g_hd_line, "HD textures: waiting while the game is open.");
+-    else if (!strcmp(state, "quality"))
+-        snprintf(g_hd_line, sizeof g_hd_line,
+-                 "HD textures are on. Refining them in the background: %ld%%.", pct);
+-    else if (!strcmp(state, "fast"))
+-        snprintf(g_hd_line, sizeof g_hd_line, "Making HD textures: %ld%%%s%s. You can play now.",
+-                 pct, level[0] ? ", now " : "", level);
+-    else
+-        snprintf(g_hd_line, sizeof g_hd_line, "Making HD textures: getting ready.");
++    if (!strcmp(what, "PLAY NOW") && !g_hd_state[0]) {
++        /* Put off: remembered, so next time Play is under the hand. */
++        char path[LAUNCHER_PATH + 32];
++        FILE *f;
++        snprintf(path, sizeof path, "%s/hd-later", g_user_dir);
++        f = fopen(path, "wb");
++        if (f) {
++            fputs("1\n", f);
++            fclose(f);
++        }
++    }
++    g_hd_skipped = 1;
++    g_rel = REL_READY;
++    if (strcmp(what, "SETTINGS") != 0)
++        do_play_from_hd = 1;                    /* launcher_tick plays */
+ }
+ 
+ /* ---------------------------------------------------------------- launch */
+@@ -2247,7 +2461,8 @@ static void draw_done(void)
+     theme_text(b, "OK", 13, 700, THEME_TEXT, THEME_CENTRE);
+ }
+ 
+-/* OK: on to the ordinary launcher, Play and all. */
++/* OK: on to the ordinary launcher, Play and all (hd_tick shows the HD
++ * screen first, where a release makes a pack). */
+ static void done_ok(void)
+ {
+     g_rel = REL_READY;
+@@ -2266,6 +2481,17 @@ static void setup_activate(int i)
+ 
+ static void setup_nav(int dx, int dy, int accept, int cancel)
+ {
++    if (g_rel == REL_HD) {
++        if (dx)
++            g_hd_sel = dx > 0 ? 0 : 1;          /* the recommended one is on the right */
++        if (accept)
++            hd_choose(g_hd_sel);
++        else if (cancel) {
++            g_hd_skipped = 1;                   /* on to the settings */
++            g_rel = REL_READY;
++        }
++        return;
++    }
+     if (g_rel == REL_DONE) {
+         if (accept || cancel)
+             done_ok();
+@@ -2295,6 +2521,17 @@ static void setup_click(int mx, int my)
+ {
+     int i;
+ 
++    if (g_rel == REL_HD) {
++        ThemeRect b = hd_right_rect();
++        if (mx >= b.x && mx < b.x + b.w && my >= b.y && my < b.y + b.h) {
++            hd_choose(0);
++            return;
++        }
++        b = hd_left_rect();
++        if (mx >= b.x && mx < b.x + b.w && my >= b.y && my < b.y + b.h)
++            hd_choose(1);
++        return;
++    }
+     if (g_rel == REL_DONE) {
+         if (hit_play(mx, my))
+             done_ok();
+@@ -2373,10 +2610,10 @@ static void draw_tab_body(void)
+     ThemeRect r;
+ 
+     if (g_tab == TAB_VIDEO) {
+-        draw_rows(g_video_rows, g_video_count, 0);
++        draw_rows(g_video_rows, g_video_count, 1);
+ #ifdef LAUNCHER_TITLE_ROWS
+     } else if (g_tab == TAB_GAME) {
+-        draw_rows(g_game_rows, g_game_count, 0);
++        draw_rows(g_game_rows, g_game_count, 1);
+ #endif
+     } else if (g_tab == TAB_LINK) {
+         draw_link();
+@@ -2634,6 +2871,8 @@ static void draw(void)
+             draw_building();
+         else if (g_rel == REL_DONE)
+             draw_done();
++        else if (g_rel == REL_HD)
++            draw_hd();
+         else
+             draw_setup();
+         return;
+@@ -2968,6 +3207,10 @@ void launcher_tick(void)
+     if (g_pulse > 1.0) g_pulse -= 1.0;
+     launcher_art_tick();
+     hd_tick();
++    if (do_play_from_hd) {
++        do_play_from_hd = 0;
++        do_play();
++    }
+     if (g_tab_t < 1.0) {
+         g_tab_t += 0.12;
+         if (g_tab_t > 1.0) g_tab_t = 1.0;

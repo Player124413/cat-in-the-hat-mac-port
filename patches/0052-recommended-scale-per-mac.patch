@@ -1,0 +1,166 @@
+diff --git a/src/config/recomp_config.c b/src/config/recomp_config.c
+index 19af7cb..dea4732 100644
+--- a/src/config/recomp_config.c
++++ b/src/config/recomp_config.c
+@@ -13,6 +13,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if defined(__APPLE__)
++#include <sys/sysctl.h>
++#endif
+ 
+ #if defined(_WIN32)
+ #include <direct.h>
+@@ -324,6 +327,47 @@ static int readable(const char *path)
+ 
+ /* ------------------------------------------------------------ settings */
+ 
++/* The chip's name, as macOS gives it ("Apple M1", "Apple M2 Pro"), or
++ * RECOMP_HOST_CHIP for a test; empty where it is not known. */
++static void host_chip(char *out, size_t n)
++{
++    const char *v = getenv("RECOMP_HOST_CHIP");
++
++    out[0] = '\0';
++    if (v && *v) {
++        snprintf(out, n, "%s", v);
++        return;
++    }
++#if defined(__APPLE__)
++    {
++        size_t len = n;
++        if (sysctlbyname("machdep.cpu.brand_string", out, &len, NULL, 0) != 0)
++            out[0] = '\0';
++        out[n - 1] = '\0';
++    }
++#endif
++}
++
++int recomp_host_recommended_scale(void)
++{
++    static int scale;
++    char chip[128];
++    const char *m;
++
++    if (scale)
++        return scale;
++    host_chip(chip, sizeof chip);
++    m = strstr(chip, "Apple M");
++    if (!m) {
++        scale = 2;              /* not an Apple chip, or not known */
++    } else {
++        int gen = atoi(m + 7);
++        int big = strstr(m, "Pro") || strstr(m, "Max") || strstr(m, "Ultra");
++        scale = (gen >= 1 && gen <= 2 && !big) ? 2 : 3;
++    }
++    return scale;
++}
++
+ static void settings_from_table(RecompSettings *s);
+ 
+ void recomp_settings_defaults(RecompSettings *s)
+@@ -402,7 +446,8 @@ static void settings_from_table(RecompSettings *s)
+     const char *v;
+ 
+     if ((v = from_table("resolution_scale")) != NULL)
+-        s->resolution_scale = clamp_int(atoi(v), 1, 8);
++        s->resolution_scale = ieq(v, "auto") ? recomp_host_recommended_scale()
++                                             : clamp_int(atoi(v), 1, 8);
+     if ((v = from_table("widescreen")) != NULL)
+         s->widescreen = !off_word(v);
+     /* A number is an override and is kept as one; "auto", like no
+@@ -1138,9 +1183,16 @@ const char *recomp_config_lookup(const char *env_name, const char *key)
+ {
+     const char *v = env_name ? getenv(env_name) : NULL;
+ 
+-    if (v && *v)
+-        return v;
+-    return from_file(key);
++    if (!(v && *v))
++        v = from_file(key);
++    /* "auto" is the scale recomp_host_recommended_scale picks, so every
++     * reader of the setting gets a number. */
++    if (v && key && !strcmp(key, "resolution_scale") && ieq(v, "auto")) {
++        static char scale[4];
++        snprintf(scale, sizeof scale, "%d", recomp_host_recommended_scale());
++        return scale;
++    }
++    return v;
+ }
+ 
+ const char *recomp_config_path(void)
+diff --git a/src/config/recomp_config.h b/src/config/recomp_config.h
+index deb11bf..ca3004b 100644
+--- a/src/config/recomp_config.h
++++ b/src/config/recomp_config.h
+@@ -311,6 +311,15 @@ typedef struct RecompSettings {
+ 
+ void recomp_settings_defaults(RecompSettings *s);
+ 
++/* The internal resolution a title's "auto" resolution_scale stands for on
++ * this machine: 2 on the base Apple M1 and M2 (7 to 10 GPU cores, the
++ * slowest Apple Silicon), 3 on every other Apple chip, 2 where the chip is
++ * not known (other hosts). From the chip's name alone (sysctl
++ * machdep.cpu.brand_string), so it needs no framework; RECOMP_HOST_CHIP
++ * stands in for the name in a test. Measured on an M5 Pro (16 cores), the
++ * Cat's heaviest scene at 3x took about 3 ms of GPU a frame (Nov 2026). */
++int recomp_host_recommended_scale(void);
++
+ /* A title's own defaults, where the toolkit's do not suit it: TimeSplitters
+  * 2 wants mouse look on, and keys laid out for a shooter. Both are pairs,
+  * NULL at the end, and are kept as given (static tables).
+diff --git a/src/launcher/launcher_home.inc b/src/launcher/launcher_home.inc
+index a6f7a79..e2216af 100644
+--- a/src/launcher/launcher_home.inc
++++ b/src/launcher/launcher_home.inc
+@@ -741,7 +741,7 @@ enum { HP_ORIGINAL, HP_RECOMMENDED, HP_MAXIMUM, HP_COUNT, HP_CUSTOM = -1 };
+ 
+ typedef struct HPreset {
+     const char *name, *line, *sentence, *thumb;
+-    int res, wide, aniso, soften;       /* soften: index into k_soften_values */
++    int res, wide, aniso, soften;       /* res 0: the one this Mac suits; soften: index into k_soften_values */
+     const char *shadow, *ao, *bloom, *sharpen, *rim, *water;
+ } HPreset;
+ 
+@@ -749,21 +749,27 @@ static const HPreset k_h_presets[HP_COUNT] = {
+     { "Original", "As it was on the Xbox",
+       "As it was on the Xbox: 4:3, original resolution, no effects.", "preset-original",
+       1, 0, 1, 1, "0", "0", "0", "0", "0", "0" },
+-    { "Recommended", "The best balance",
+-      "Sharp, widescreen, with soft lighting. The best balance.", "preset-recommended",
+-      3, 1, 16, 0, "1.5", "1", "1", "0.40", "0", "1" },
++    { "Recommended", "Picked for this Mac",
++      "Sharp, widescreen, with soft lighting. The resolution is picked for this Mac.",
++      "preset-recommended",
++      0, 1, 16, 0, "1.5", "1", "1", "0.40", "0", "1" },
+     { "Maximum", "Needs a recent Mac",
+       "4x resolution and every effect on. Needs a recent Mac.", "preset-maximum",
+       4, 1, 16, 0, "1.5", "1", "1", "0.40", "0.30", "1" },
+ };
+ 
++static int h_preset_res(const HPreset *s)
++{
++    return s->res ? s->res : recomp_host_recommended_scale();
++}
++
+ static int h_preset_now(void)
+ {
+     int p;
+ 
+     for (p = 0; p < HP_COUNT; p++) {
+         const HPreset *s = &k_h_presets[p];
+-        if (g_settings.resolution_scale != s->res || g_settings.anisotropy != s->aniso ||
++        if (g_settings.resolution_scale != h_preset_res(s) || g_settings.anisotropy != s->aniso ||
+             g_soften_index != s->soften)
+             continue;
+ #ifndef LAUNCHER_NO_WIDESCREEN
+@@ -791,7 +797,7 @@ static void h_preset_apply(int p)
+ {
+     const HPreset *s = &k_h_presets[p];
+ 
+-    g_settings.resolution_scale = s->res;
++    g_settings.resolution_scale = h_preset_res(s);
+     g_settings.anisotropy = s->aniso;
+     g_soften_index = s->soften;
+ #ifndef LAUNCHER_NO_WIDESCREEN

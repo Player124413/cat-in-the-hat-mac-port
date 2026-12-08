@@ -1,0 +1,17 @@
+The Cat's launcher uses the HOME layout (needs 0045): game name and the
+port's issue page for "Report it on GitHub". Title project only:
+patch -p1 -d recompose.
+
+diff --git a/titles/catinthehat/CMakeLists.txt b/titles/catinthehat/CMakeLists.txt
+index 1619956..b1bc576 100644
+--- a/titles/catinthehat/CMakeLists.txt
++++ b/titles/catinthehat/CMakeLists.txt
+@@ -195,5 +195,7 @@ recomp_title_widescreen(HOR_PLUS REGISTER 96 102 108 54)
+ # (src/title_defaults.c).
+ if(COMMAND recomp_add_launcher)
+     recomp_add_launcher(${PROJECT_NAME}_launcher $<TARGET_FILE_NAME:${PROJECT_NAME}>
+-        DEFAULTS src/title_defaults.c ROWS BRAND "Cat in the Hat Mac Port")
++        DEFAULTS src/title_defaults.c ROWS HOME BRAND "Cat in the Hat Mac Port"
++        GAME_NAME "The Cat in the Hat"
++        REPORT_URL "https://github.com/debrey2021-sys/cat-in-the-hat-mac-port/issues")
+ endif()

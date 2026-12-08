@@ -1,0 +1,173 @@
+HD pack beside the game; the launcher starts HD making and says how far it is
+
+- hle_d3d8_texpack.c: without RECOMP_TEX_PACK, a folder named hd beside the
+  executable is the pack, unless hd_textures = 0 (RECOMP_HD_TEXTURES). It is
+  what a self-building release makes on the player's Mac from their own disc
+  (the port's tools/hd/make_hd.py).
+- launcher.c: a release that carries hd/start-hd.sh has it started once the
+  game is built; one line above the footer says how far the pack is, read
+  from <user dir>/hd/status.json.
+- title_defaults.c: an "HD textures" row on the GAME tab (hd_textures).
+
+Verified 2026-11-26 on macOS with the release app: the launcher, handed the
+disc image, built the game (27 s) and started make_hd.py by itself; the fast
+pass over the whole game took 694 s for 1,607 textures; the game then loaded
+the pack beside it (66 textures replaced in a 30 s Boiler run) and HD making
+paused while the game ran. Screens captured offscreen, not clicked by hand.
+Shared code in the first two files.
+
+diff --git a/src/hle/hle_d3d8_texpack.c b/src/hle/hle_d3d8_texpack.c
+index c185590..e9ba9c4 100644
+--- a/src/hle/hle_d3d8_texpack.c
++++ b/src/hle/hle_d3d8_texpack.c
+@@ -36,6 +36,7 @@
+ #include "hle_d3d8_texpack.h"
+ #include "recomp_config.h"
+ #include "recomp_pad.h"
++#include "platform/host_main.h"
+ 
+ #define STB_IMAGE_STATIC
+ #define STB_IMAGE_IMPLEMENTATION
+@@ -75,6 +76,23 @@ static const char *pack_dir(void)
+         const char *v = getenv("RECOMP_TEX_PACK");
+         read = 1;
+         dir = v && *v ? v : NULL;
++        /* Without the variable: a folder named hd beside the executable, the
++         * pack a self-building release makes on the player's machine from
++         * their own disc (the port's make_hd.py). hd_textures = 0
++         * (RECOMP_HD_TEXTURES) leaves it unused. Read once, when the first
++         * texture asks: what is in the folder then is this session's pack. */
++        if (!dir && recomp_config_bool("RECOMP_HD_TEXTURES", "hd_textures", 1)) {
++            static char beside[1100];
++            struct stat st;
++            if (host_exe_path(beside, sizeof beside - 8)) {
++                host_path_dirname(beside);
++                strcat(beside, "/hd");
++                if (stat(beside, &st) == 0 && (st.st_mode & S_IFDIR)) {
++                    dir = beside;
++                    fprintf(stderr, "[TEXPACK] using the pack beside the game: %s\n", beside);
++                }
++            }
++        }
+     }
+     return dir;
+ }
+diff --git a/src/launcher/launcher.c b/src/launcher/launcher.c
+index ee50871..93f3619 100644
+--- a/src/launcher/launcher.c
++++ b/src/launcher/launcher.c
+@@ -1287,6 +1287,72 @@ static int settings_save(void)
+     return 1;
+ }
+ 
++/* ------------------------------------------------- the release's HD pack */
++
++/* A release may carry hd/start-hd.sh: it makes the title's HD texture pack
++ * from the player's own disc, in the background, and leaves at once if the
++ * pack is done or being made (the port's tools/hd). The launcher starts it
++ * when the game is built and says how far it is from the pack's status.json
++ * (make_hd.py): one line above the footer, nothing to press. */
++static char g_hd_line[160];
++
++static long hd_num(const char *text, const char *key)
++{
++    char pat[48];
++    const char *p;
++
++    snprintf(pat, sizeof pat, "\"%s\":", key);
++    p = strstr(text, pat);
++    return p ? strtol(p + strlen(pat), NULL, 10) : 0;
++}
++
++static void hd_tick(void)
++{
++    static int started, wait;
++    char path[LAUNCHER_PATH + 64], text[1024], state[24], level[48];
++    long done, total, pct;
++
++    if (!g_release || g_rel != REL_READY)
++        return;
++    if (!started) {
++        FILE *f;
++        started = 1;
++        snprintf(path, sizeof path, "%s/hd/start-hd.sh", g_release_dir);
++        f = fopen(path, "rb");
++        if (f) {
++            fclose(f);
++            lhost_launch(path, g_release_dir);
++        }
++    }
++    if (wait-- > 0)
++        return;
++    wait = 90;                                   /* a second and a half */
++    snprintf(path, sizeof path, "%s/hd/status.json", g_user_dir);
++    if (!read_small_file(path, text, sizeof text)) {
++        g_hd_line[0] = '\0';
++        return;
++    }
++    if (!json_str(text, "state", state, sizeof state))
++        state[0] = '\0';
++    if (!json_str(text, "level", level, sizeof level))
++        level[0] = '\0';
++    done = hd_num(text, "done");
++    total = hd_num(text, "total");
++    pct = total > 0 ? done * 100 / total : 0;
++    if (!strcmp(state, "done"))
++        snprintf(g_hd_line, sizeof g_hd_line, "HD textures are ready.");
++    else if (!strcmp(state, "paused"))
++        snprintf(g_hd_line, sizeof g_hd_line, "HD textures: waiting while the game is open.");
++    else if (!strcmp(state, "quality"))
++        snprintf(g_hd_line, sizeof g_hd_line,
++                 "HD textures are on. Refining them in the background: %ld%%.", pct);
++    else if (!strcmp(state, "fast"))
++        snprintf(g_hd_line, sizeof g_hd_line, "Making HD textures: %ld%%%s%s. You can play now.",
++                 pct, level[0] ? ", now " : "", level);
++    else
++        snprintf(g_hd_line, sizeof g_hd_line, "Making HD textures: getting ready.");
++}
++
+ /* ---------------------------------------------------------------- launch */
+ 
+ static int launch_game(void)
+@@ -2588,6 +2654,11 @@ static void draw(void)
+ 
+     draw_tab_body();
+ 
++    if (g_hd_line[0]) {
++        r.x = 60; r.y = g_ch - 72; r.w = g_cw - 290; r.h = 24;
++        theme_text(r, g_hd_line, 11, 400, THEME_GREEN, THEME_LEFT);
++    }
++
+     /* The footer says how to drive it, and changes with what is plugged in. */
+     r.x = 60; r.y = g_ch - 44; r.w = g_cw - 260; r.h = 24;
+     theme_text(r, g_pad_seen
+@@ -2896,6 +2967,7 @@ void launcher_tick(void)
+     g_pulse += 0.006;
+     if (g_pulse > 1.0) g_pulse -= 1.0;
+     launcher_art_tick();
++    hd_tick();
+     if (g_tab_t < 1.0) {
+         g_tab_t += 0.12;
+         if (g_tab_t > 1.0) g_tab_t = 1.0;
+diff --git a/titles/catinthehat/src/title_defaults.c b/titles/catinthehat/src/title_defaults.c
+index c1e73a3..769bace 100644
+--- a/titles/catinthehat/src/title_defaults.c
++++ b/titles/catinthehat/src/title_defaults.c
+@@ -35,6 +35,7 @@ const char *const recomp_title_settings[] = {
+     "water",               "1",
+     "skip_movies",         "vug, universal, dreamworks, magenta",
+     "pause_in_background", "1",
++    "hd_textures",         "1",
+     NULL
+ };
+ 
+@@ -65,6 +66,9 @@ const RecompTitleRow recomp_title_rows[] = {
+     { "post_rim", "Rim light",
+       "A thin edge of light on characters against the background. Not the console's look.",
+       k_rim_v, k_rim_l },
++    { "hd_textures", "HD textures",
++      "Use the HD textures made from your disc, once they are ready. Off shows the originals.",
++      k_off_on_v, k_off_on_l },
+     { "water", "Better water",
+       "Refraction and highlights on the water in Trouble Bath and Wishy Washy.",
+       k_off_on_v, k_off_on_l },

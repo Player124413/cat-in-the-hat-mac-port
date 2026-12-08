@@ -1,0 +1,172 @@
+diff --git a/src/d3d/rhi_vulkan.c b/src/d3d/rhi_vulkan.c
+--- a/src/d3d/rhi_vulkan.c
++++ b/src/d3d/rhi_vulkan.c
+@@ -217,6 +217,7 @@
+     VkFormat    color, depth;
+     uint32_t    samples;
+     uint32_t    topo_class;
++    uint32_t    stride[MAX_VB];     /* zero, except where strides are fixed (key_strides) */
+ } PipeKey;
+ 
+ typedef struct {
+@@ -226,6 +227,7 @@
+     uint32_t   nb;
+     uint32_t   vb_slots[MAX_VB];
+     uint32_t   nvb;
++    int        fixed_stride;        /* built without dynamic stride (key_strides) */
+ } Pipe;
+ 
+ static struct {
+@@ -264,6 +266,7 @@
+ 
+     Pipe                   **pipes;
+     uint32_t                 pipe_cap, npipes;
++    int                      fixed_stride;  /* strides are in the pipeline, not set per draw (key_strides) */
+     uint64_t                 next_id;
+ 
+     /* dummies for what a draw leaves unbound */
+@@ -3518,6 +3521,38 @@
+     return h;
+ }
+ 
++/* Dynamic vertex stride is not everywhere. MoltenVK has it from macOS 14
++ * (Metal's per-draw stride arrived there) and on macOS 13 refuses every
++ * pipeline that asks for it, so every draw was skipped and the screen stayed
++ * black. Where that happens the stride is fixed in the pipeline instead and
++ * is part of its key. V.fixed_stride is set the first time a pipeline is
++ * refused with dynamic stride and then builds without it, or from the start
++ * by RECOMP_VK_FIXED_STRIDE=1, which tests that path on a system with both.
++ * Everywhere else the key's strides stay zero and nothing changes. */
++static void key_strides(PipeKey *k)
++{
++    static int asked = -1;
++    uint32_t i;
++    if (asked < 0) {
++        const char *e = getenv("RECOMP_VK_FIXED_STRIDE");
++        asked = e && atoi(e);
++        if (asked)
++            fprintf(stderr, "[RHI] vulkan: strides are fixed in each pipeline (RECOMP_VK_FIXED_STRIDE)\n");
++    }
++    if (asked)
++        V.fixed_stride = 1;
++    memset(k->stride, 0, sizeof k->stride);
++    if (!V.fixed_stride || !V.layout)
++        return;
++    for (i = 0; i < V.layout->n; i++) {
++        uint32_t slot = V.layout->e[i].slot;
++        if (slot < MAX_VB) {
++            RhiBuffer *b = V.vb[slot].b;
++            k->stride[slot] = b && b->nver ? V.vb[slot].stride : 0;
++        }
++    }
++}
++
+ static Pipe **pipe_slot(const PipeKey *k)
+ {
+     uint64_t h = hash_key(k);
+@@ -3640,9 +3675,11 @@
+         VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+         VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+         VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+-        VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
+-        VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
++        VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
++        VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,   /* last: left out where strides are fixed */
+     };
++    const uint32_t ndyn = sizeof dyn / sizeof dyn[0];
++    VkResult made;
+     VkPipelineDynamicStateCreateInfo dy = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+     VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+     VkGraphicsPipelineCreateInfo gci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+@@ -3718,7 +3755,7 @@
+     }
+     for (k = 0; k < p->nvb; k++) {
+         vb[k].binding = p->vb_slots[k];
+-        vb[k].stride = 0;
++        vb[k].stride = V.fixed_stride && p->vb_slots[k] < MAX_VB ? key->stride[p->vb_slots[k]] : 0;
+         vb[k].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+     }
+     vi.vertexBindingDescriptionCount = p->nvb;
+@@ -3747,7 +3784,7 @@
+     ba.colorWriteMask = key->ps ? (key->blend.write_mask & 0xF) : 0;
+     cb.attachmentCount = key->color ? 1 : 0;
+     cb.pAttachments = &ba;
+-    dy.dynamicStateCount = sizeof dyn / sizeof dyn[0];
++    dy.dynamicStateCount = V.fixed_stride ? ndyn - 1 : ndyn;
+     dy.pDynamicStates = dyn;
+     ri.colorAttachmentCount = key->color ? 1 : 0;
+     ri.pColorAttachmentFormats = &p->key.color;
+@@ -3765,7 +3802,27 @@
+     gci.pColorBlendState = &cb;
+     gci.pDynamicState = &dy;
+     gci.layout = V.pipe_layout;
+-    if (vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &gci, NULL, &p->pipe) != VK_SUCCESS) {
++    made = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &gci, NULL, &p->pipe);
++    if (made != VK_SUCCESS && !V.fixed_stride) {
++        /* Refused with dynamic stride (macOS 13): once more with the strides
++         * of the buffers bound now, and that way from here on if it works. */
++        V.fixed_stride = 1;
++        key_strides(&p->key);
++        for (k = 0; k < p->nvb; k++)
++            vb[k].stride = p->vb_slots[k] < MAX_VB ? p->key.stride[p->vb_slots[k]] : 0;
++        dy.dynamicStateCount = ndyn - 1;
++        p->pipe = VK_NULL_HANDLE;
++        made = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &gci, NULL, &p->pipe);
++        if (made == VK_SUCCESS) {
++            fprintf(stderr, "[RHI] vulkan: no dynamic vertex stride on this system (macOS 13); "
++                            "strides are fixed in each pipeline\n");
++        } else {
++            V.fixed_stride = 0;
++            memset(p->key.stride, 0, sizeof p->key.stride);
++        }
++    }
++    p->fixed_stride = V.fixed_stride;
++    if (made != VK_SUCCESS) {
+         static int said;
+         if (said++ < 10)
+             fprintf(stderr, "[RHI] vulkan: a pipeline could not be built; its draws are skipped\n");
+@@ -3795,20 +3852,27 @@
+     k.samples = V.rt_color ? V.rt_color->image->desc.samples
+                            : V.rt_depth ? V.rt_depth->image->desc.samples : 1;
+     k.topo_class = topo_class(V.topology);
++    key_strides(&k);
+     if (!k.color)
+         memset(&k.blend, 0, sizeof k.blend);
+     if (V.npipes * 10 >= V.pipe_cap * 7 && !pipes_grow())
+         return NULL;
+     s = pipe_slot(&k);
+     if (!*s) {
+-        *s = build_pipeline(&k);
+-        if (*s) {
++        Pipe *p = build_pipeline(&k);
++        /* The first pipeline a system refuses with dynamic stride comes back
++         * with strides in its key (key_strides): it is kept under that key. */
++        if (p && memcmp(&p->key, &k, sizeof k) != 0)
++            s = pipe_slot(&p->key);
++        if (p && !*s) {
++            *s = p;
+             V.npipes++;
+             /* Saved as it grows too, not only at shutdown: a run that is
+              * killed or crashes never reaches the destroy path. */
+             if (V.npipes % 32 == 0)
+                 pcache_save();
+         }
++        return p;
+     }
+     return *s;
+ }
+@@ -4064,12 +4128,12 @@
+             off = V.vb[slot].offset;
+             stride = V.vb[slot].stride;
+         }
+-        vkCmdBindVertexBuffers2(cb, slot, 1, &buf, &off, NULL, &stride);
++        vkCmdBindVertexBuffers2(cb, slot, 1, &buf, &off, NULL, p->fixed_stride ? NULL : &stride);
+     }
+     if (!p->nvb) {
+         /* Dynamic stride wants a stride bound even when nothing is read. */
+         VkDeviceSize off = 0, stride = 0;
+-        vkCmdBindVertexBuffers2(cb, 0, 1, &V.zero_b, &off, NULL, &stride);
++        vkCmdBindVertexBuffers2(cb, 0, 1, &V.zero_b, &off, NULL, p->fixed_stride ? NULL : &stride);
+     }
+     return push_descriptors(p);
+ }

@@ -1,0 +1,11 @@
+diff --git a/titles/catinthehat/CMakeLists.txt b/titles/catinthehat/CMakeLists.txt
+index b1bc576..63e13ef 100644
+--- a/titles/catinthehat/CMakeLists.txt
++++ b/titles/catinthehat/CMakeLists.txt
+@@ -197,5 +197,5 @@ if(COMMAND recomp_add_launcher)
+     recomp_add_launcher(${PROJECT_NAME}_launcher $<TARGET_FILE_NAME:${PROJECT_NAME}>
+         DEFAULTS src/title_defaults.c ROWS HOME BRAND "Cat in the Hat Mac Port"
+         GAME_NAME "The Cat in the Hat"
+-        REPORT_URL "https://github.com/debrey2021-sys/cat-in-the-hat-mac-port/issues")
++        REPORT_URL "https://github.com/pushbackgames/cat-in-the-hat-mac-port/issues")
+ endif()

@@ -1,0 +1,35 @@
+--- src/ui/game3/choice.lua	2026-11-16 18:09:33
++++ src/ui/game3/choice.lua	2026-11-24 14:44:07
+@@ -57,6 +57,9 @@
+ 
+ function Choice.yesNo(cb, layout)
+   Choice.active = true
++  -- A menu never consumes the button press that opened it (GBA menu tasks
++  -- first read JOY_NEW on the following frame).
++  Choice.fresh = true
+   Choice.kind = "yesno"
+   layout = layout or {}
+   Choice.style = layout.style
+@@ -89,6 +92,9 @@
+ 
+ function Choice.multi(options, defaultIdx, cb, layout)
+   Choice.active = true
++  -- A menu never consumes the button press that opened it (GBA menu tasks
++  -- first read JOY_NEW on the following frame).
++  Choice.fresh = true
+   Choice.kind = "multi"
+   Choice.style = nil
+   Choice.options = options or {}
+--- src/ui/game3/hud.lua	2026-11-16 18:09:33
++++ src/ui/game3/hud.lua	2026-11-24 14:44:07
+@@ -271,6 +271,10 @@
+ 
+   -- Choice in field/scripting (in battle, Choice is driven by Battle.update).
+   if not inBattle and Choice.active then
++    if Choice.fresh then
++      Choice.fresh = false
++      if input:wasPressed("a") or input:wasPressed("b") then return end
++    end
+     if input:wasPressed("up") then Choice.move(-1, 0)
+     elseif input:wasPressed("down") then Choice.move(1, 0)
+     elseif input:wasPressed("left") then Choice.move(0, -1)

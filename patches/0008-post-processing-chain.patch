@@ -1,0 +1,2591 @@
+diff --git a/src/config/recomp_config.c b/src/config/recomp_config.c
+--- a/src/config/recomp_config.c
++++ b/src/config/recomp_config.c
+@@ -342,6 +342,20 @@
+     s->vrr               = 1;
+     s->frame_interp      = 1;
+     s->fov               = 0;
++    s->post_ao              = 0;
++    s->post_ao_strength     = 0.5;
++    s->post_ao_radius       = 0.0;
++    s->post_bloom           = 0;
++    s->post_bloom_strength  = 0.06;
++    s->post_bloom_threshold = 0.8;
++    s->post_lut[0]          = 0;
++    s->post_lut_strength    = 1.0;
++    snprintf(s->post_grade_scope, sizeof s->post_grade_scope, "scene");
++    s->post_saturation      = 1.0;
++    s->post_contrast        = 1.0;
++    s->post_gamma           = 1.0;
++    s->post_sharpen         = 0.0;
++    snprintf(s->resolve_filter, sizeof s->resolve_filter, "box");
+     s->mouse_look        = 0;
+     s->mouse_sensitivity = RECOMP_MOUSE_SENSITIVITY_DEFAULT;
+     s->mouse_invert      = 0;
+@@ -377,6 +391,7 @@
+ }
+ 
+ static int clamp_int(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
++static double clamp_real(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
+ 
+ /* The settings the lookup table holds, over what `s` has: the file's
+  * lines, or a title's defaults (recomp_title_defaults_install). */
+@@ -428,6 +443,36 @@
+         s->fov = atoi(v) <= 0 ? 0 : clamp_int(atoi(v), RECOMP_FOV_MIN, RECOMP_FOV_MAX);
+     if ((v = from_table("frame_interp")) != NULL)
+         s->frame_interp = clamp_int(atoi(v), 1, 4);
++    if ((v = from_table("post_ao")) != NULL)
++        s->post_ao = !off_word(v);
++    if ((v = from_table("post_ao_strength")) != NULL)
++        s->post_ao_strength = clamp_real(atof(v), 0.0, 1.0);
++    if ((v = from_table("post_ao_radius")) != NULL)
++        s->post_ao_radius = atof(v) > 0.0 ? atof(v) : 0.0;
++    if ((v = from_table("post_bloom")) != NULL)
++        s->post_bloom = !off_word(v);
++    if ((v = from_table("post_bloom_strength")) != NULL)
++        s->post_bloom_strength = clamp_real(atof(v), 0.0, 1.0);
++    if ((v = from_table("post_bloom_threshold")) != NULL)
++        s->post_bloom_threshold = clamp_real(atof(v), 0.0, 1.0);
++    if ((v = from_table("post_lut")) != NULL)
++        snprintf(s->post_lut, sizeof s->post_lut, "%s", ieq(v, "off") ? "" : v);
++    if ((v = from_table("post_lut_strength")) != NULL)
++        s->post_lut_strength = clamp_real(atof(v), 0.0, 1.0);
++    if ((v = from_table("post_grade_scope")) != NULL)
++        snprintf(s->post_grade_scope, sizeof s->post_grade_scope, "%s",
++                 ieq(v, "all") ? "all" : "scene");
++    if ((v = from_table("post_saturation")) != NULL)
++        s->post_saturation = clamp_real(atof(v), 0.0, 2.0);
++    if ((v = from_table("post_contrast")) != NULL)
++        s->post_contrast = clamp_real(atof(v), 0.5, 1.5);
++    if ((v = from_table("post_gamma")) != NULL)
++        s->post_gamma = clamp_real(atof(v), 0.5, 2.0);
++    if ((v = from_table("post_sharpen")) != NULL)
++        s->post_sharpen = clamp_real(atof(v), 0.0, 1.0);
++    if ((v = from_table("resolve_filter")) != NULL)
++        snprintf(s->resolve_filter, sizeof s->resolve_filter, "%s",
++                 ieq(v, "sharp") ? "sharp" : "box");
+     if ((v = from_table("mouse_look")) != NULL)
+         s->mouse_look = !off_word(v);
+     if ((v = from_table("mouse_invert")) != NULL)
+@@ -516,6 +561,9 @@
+ static const char *const k_written_keys[] = {
+     "resolution_scale", "widescreen", "hor_plus", "hor_plus_register", "widescreen_2d",
+     "anisotropy", "post_soften", "renderer", "frame_cap", "fps_overlay", "fullscreen", "vrr", "frame_interp", "fov",
++    "post_ao", "post_ao_strength", "post_ao_radius", "post_bloom", "post_bloom_strength",
++    "post_bloom_threshold", "post_lut", "post_lut_strength", "post_grade_scope",
++    "post_saturation", "post_contrast", "post_gamma", "post_sharpen", "resolve_filter",
+     "mouse_look", "mouse_sensitivity", "mouse_invert", "touch_controls", "touch_opacity", "touch_scale",
+     "game_dir", "syslink", "syslink_host", "syslink_port", "syslink_code", "syslink_upnp",
+     "coop", "coop_port",
+@@ -731,6 +779,53 @@
+ 
+     fprintf(f,
+         "\n"
++        "# Post-processing of the 3D picture, before the game's menus and HUD\n"
++        "# go over it. Each is off at its default and costs nothing off.\n"
++        "#\n"
++        "# Ambient occlusion: soft shadow where surfaces meet.    [RECOMP_POST_AO]\n"
++        "post_ao = %d\n"
++        "# How dark, 0 to 1.                            [RECOMP_POST_AO_STRENGTH]\n"
++        "post_ao_strength = %.2f\n"
++        "# How far it reaches, in the game's units; 0 works it out from the\n"
++        "# camera.                                        [RECOMP_POST_AO_RADIUS]\n"
++        "post_ao_radius = %g\n"
++        "#\n"
++        "# A soft glow around the brightest parts.             [RECOMP_POST_BLOOM]\n"
++        "post_bloom = %d\n"
++        "# How strong, 0 to 1, and how bright a part must be to glow, 0 to 1.\n"
++        "#                  [RECOMP_POST_BLOOM_STRENGTH, RECOMP_POST_BLOOM_THRESHOLD]\n"
++        "post_bloom_strength = %.2f\n"
++        "post_bloom_threshold = %.2f\n"
++        "#\n"
++        "# A colour grade from a .cube 3D LUT file (beside the game, or a full\n"
++        "# path), and how much of it, 0 to 1.  [RECOMP_POST_LUT, _LUT_STRENGTH]\n"
++        "post_lut = %s\n"
++        "post_lut_strength = %.2f\n"
++        "# Saturation 0 to 2, contrast 0.5 to 1.5, gamma 0.5 to 2 (above 1 is\n"
++        "# brighter); 1 leaves each alone.\n"
++        "#        [RECOMP_POST_SATURATION, RECOMP_POST_CONTRAST, RECOMP_POST_GAMMA]\n"
++        "post_saturation = %.2f\n"
++        "post_contrast = %.2f\n"
++        "post_gamma = %.2f\n"
++        "# What the grade covers: scene (the 3D picture) or all (menus, HUD and\n"
++        "# movies too).                             [RECOMP_POST_GRADE_SCOPE]\n"
++        "post_grade_scope = %s\n"
++        "#\n"
++        "# Sharpen the 3D picture, 0 (off) to 1.             [RECOMP_POST_SHARPEN]\n"
++        "post_sharpen = %.2f\n"
++        "#\n"
++        "# How the picture is scaled to the window: box, or sharp (Catmull-Rom\n"
++        "# when the window is about the picture's size).  [RECOMP_RESOLVE_FILTER]\n"
++        "resolve_filter = %s\n",
++        s->post_ao ? 1 : 0, s->post_ao_strength, s->post_ao_radius,
++        s->post_bloom ? 1 : 0, s->post_bloom_strength, s->post_bloom_threshold,
++        s->post_lut[0] ? s->post_lut : "off", s->post_lut_strength,
++        s->post_saturation, s->post_contrast, s->post_gamma,
++        s->post_grade_scope[0] ? s->post_grade_scope : "scene",
++        s->post_sharpen, s->resolve_filter[0] ? s->resolve_filter : "box");
++
++    fprintf(f,
++        "\n"
+         "# The on-screen controls, for a device without a pad. auto shows them\n"
+         "# while no pad is connected and hides them when one is used; a touch\n"
+         "# brings them back.                         [RECOMP_TOUCH_CONTROLS]\n"
+diff --git a/src/config/recomp_config.h b/src/config/recomp_config.h
+--- a/src/config/recomp_config.h
++++ b/src/config/recomp_config.h
+@@ -239,6 +239,23 @@
+     int  vrr;                   /* 0 or 1: present for variable refresh when fullscreen */
+     int  frame_interp;          /* 1 (off) to 4: frames shown for each the game draws */
+     int  fov;                   /* vertical field of view in degrees; 0: the game's own */
++    /* Post-processing of the 3D scene (src/d3d/d3d8_post.c), each off at
++     * its default, and the filter the frame is scaled to the window with
++     * (src/d3d/d3d8_display.c). */
++    int    post_ao;             /* 0 or 1: ambient occlusion */
++    double post_ao_strength;    /* 0 .. 1 */
++    double post_ao_radius;      /* in the game's units; 0: from the camera */
++    int    post_bloom;          /* 0 or 1 */
++    double post_bloom_strength; /* 0 .. 1 */
++    double post_bloom_threshold;/* 0 .. 1 */
++    char   post_lut[512];       /* a .cube 3D LUT, or empty for none */
++    double post_lut_strength;   /* 0 .. 1 */
++    char   post_grade_scope[8]; /* "scene" or "all" */
++    double post_saturation;     /* 0 .. 2 */
++    double post_contrast;       /* 0.5 .. 1.5 */
++    double post_gamma;          /* 0.5 .. 2 */
++    double post_sharpen;        /* 0 (off) .. 1 */
++    char   resolve_filter[8];   /* "box" or "sharp" */
+     /* Mouse look (src/input/input_bindings.c): the mouse moves controller
+      * 1's right stick, on top of whatever is bound to it. Per title, unlike
+      * the bindings, because a camera on the mouse is right for one game and
+diff --git a/src/d3d/CMakeLists.txt b/src/d3d/CMakeLists.txt
+--- a/src/d3d/CMakeLists.txt
++++ b/src/d3d/CMakeLists.txt
+@@ -22,6 +22,7 @@
+     d3d8_depthcopy.c
+     d3d8_clear.c
+     d3d8_display.c
++    d3d8_post.c
+     d3d8_compile.c
+     rhi.c
+     rhi_shader_cache.c
+diff --git a/src/d3d/d3d8_device.c b/src/d3d/d3d8_device.c
+--- a/src/d3d/d3d8_device.c
++++ b/src/d3d/d3d8_device.c
+@@ -127,6 +127,17 @@
+ /* The device's own depth buffer as a surface object, so SetRenderTarget can
+  * name it: a NULL depth surface means no depth, as in D3D8. */
+ static D3D8Surface *g_auto_ds = NULL;
++/* Post-processing (d3d8_post.h): the scene-sized texture the title is
++ * drawing its 3D into this frame, with the device's depth, or NULL. Set by
++ * the draws (post_note_draw), acted on when the title leaves that texture
++ * for the back buffer (dev_SetRenderTarget), forgotten at present. Only
++ * compared, never dereferenced once the surface could have gone. */
++static D3D8Surface *g_post_scene_rt = NULL;
++/* The same for a scene drawn straight into the back buffer: 3D has gone
++ * there this frame (post_note_draw), and the chain has run on it. */
++static BOOL g_post_bb_3d = FALSE, g_post_bb_done = FALSE;
++static int  post_back_buffer(void);
++static void rebind_stage_srvs(RhiImage *target);
+ 
+ /* Palettized texture palettes (256 ARGB entries per stage) */
+ #define D3D8_PALETTE_ENTRIES 256
+@@ -169,6 +180,7 @@
+ #include "d3d8_overlay.h"
+ #include "d3d8_touch.h"
+ #include "d3d8_movie.h"
++#include "d3d8_post.h"
+ 
+ /* ================================================================
+  * Public frame pump (called from recompiled game code)
+@@ -733,7 +745,19 @@
+         }
+         fit = d3d8_display_fit(shape_w, shape_h, s->swap_width, s->swap_height);
+     }
+-    d3d8_display_resolve(s->rhi_scene_srv, s->width, s->height, rhi_swapchain_view(), fit);
++    /* A scene drawn into the back buffer with no 2D after it: processed
++     * now, once (post_back_buffer). The stage textures it disturbed are put
++     * back for the title's next draw. */
++    if (post_back_buffer())
++        rebind_stage_srvs(g_cur_rt ? g_cur_rt->image : NULL);
++    /* post_grade_scope = all: the resolve reads a graded copy and the frame
++     * itself is left as the title drew it, so presenting it again grades
++     * it once. Otherwise this is the scene's own view. */
++    d3d8_display_resolve(d3d8_post_present(s->rhi_scene_image, s->rhi_scene_srv),
++                         s->width, s->height, rhi_swapchain_view(), fit);
++    d3d8_post_frame_done();
++    g_post_scene_rt = NULL;
++    g_post_bb_3d = g_post_bb_done = FALSE;
+     d3d8_overlay_present(rhi_swapchain_view(), s->swap_width, s->swap_height, fit.x, fit.y, fit.h);
+     d3d8_touch_draw(rhi_swapchain_view(), s->swap_width, s->swap_height);
+     if (g_ui_hook)
+@@ -1160,6 +1184,7 @@
+         xbox_D3D8ScreenCopyShutdown();
+         xbox_D3D8DepthCopyShutdown();
+         d3d8_display_shutdown();
++        d3d8_post_shutdown();
+         d3d8_vsh_shutdown();
+         d3d8_combiners_shutdown();
+         d3d8_states_shutdown();
+@@ -1937,8 +1962,113 @@
+             RhiView *none = NULL;
+             rhi_set_textures(stage, 1, &none);
+         }
++}
++
++/* Whether a draw is part of the 2D layer for post-processing: what the
++ * shader path or the title's own test called screen-space, or a fixed-
++ * function draw through an orthographic projection (a w column of 0, 0, 0,
++ * 1), which is how The Cat in the Hat draws its text. Nothing drawn that
++ * way is in the perspective scene, whatever its placement in widescreen. */
++static BOOL post_draw_is_2d(void)
++{
++    const float *p;
++
++    if (g_2d_screen_space)
++        return TRUE;
++    if (d3d8_vsh_is_programmable(g_device_state.vertex_shader))
++        return FALSE;
++    p = (const float *)&g_device_state.transforms[D3DTS_PROJECTION];
++    return p[3] == 0.0f && p[7] == 0.0f && p[11] == 0.0f && p[15] != 0.0f;
+ }
+ 
++/* The camera, from a program drawing in perspective through its own
++ * registers: the projection register it writes oPos from (c[0], c[6], c[12]
++ * or c[-42] in The Cat in the Hat, as d3d8_vsh.c finds per program). */
++static void post_note_camera(void)
++{
++    float wvp[16], ss_scale[4], ss_offset[4];
++    int reg, k, ss_on = 0;
++
++    if (!d3d8_vsh_is_programmable(g_device_state.vertex_shader) ||
++        !d3d8_vsh_bound_uses_projection() || d3d8_vsh_bound_projection_is_ortho())
++        return;
++    reg = d3d8_vsh_bound_proj_reg();
++    if (reg < 0 || reg + 3 >= NV2A_VS_MAX_CONSTANTS)
++        return;
++    for (k = 0; k < 4; k++)
++        memcpy(wvp + k * 4, d3d8_vsh_constant(reg + k), 4 * sizeof(float));
++    /* As drawn: a runtime-applied Hor+ widens the x row at upload, after
++     * these values (1 for The Cat in the Hat, which claims the factor and
++     * widens its own camera). RECOMP_CAMERA_ZOOM is not followed. */
++    {
++        float hp = d3d8_vsh_hor_plus_for_draw();
++        for (k = 0; k < 4; k++)
++            wvp[k] *= hp;
++    }
++    d3d8_vsh_get_screenspace(ss_scale, ss_offset, &ss_on);
++    d3d8_post_note_camera(wvp, d3d8_vsh_constant(58)[2], d3d8_vsh_constant(59)[2],
++                          ss_on ? ss_scale[2] : 0.0f);
++}
++
++/* Post-processing of a scene drawn straight into the back buffer: The Cat
++ * in the Hat's hub has no scene texture, its 3D and then its 2D go to the
++ * back buffer. Run once, before the first 2D draw after the frame's 3D, or
++ * at present if no 2D follows. Nonzero when it ran. */
++static int post_back_buffer(void)
++{
++    if (!g_post_bb_3d)
++        return 0;
++    g_post_bb_3d = FALSE;
++    g_post_bb_done = TRUE;
++    d3d8_post_scene(g_device_state.rhi_scene_image, g_device_state.rhi_default_rtv,
++                    d3d8_GetDepthSampledView(), d3d8_GetDepthImage());
++    return 1;
++}
++
++/* After d3d8_states_apply, so the program and its constants for this draw
++ * are the bound ones. Marks the frame's scene -- a 3D draw with the
++ * device's depth into a scene-sized texture (g_post_scene_rt, processed in
++ * dev_SetRenderTarget) or into the back buffer (g_post_bb_3d) -- and notes
++ * its camera. Returns nonzero when this is the first 2D draw onto a back
++ * buffer holding the frame's 3D and the chain has just run on it: the
++ * caller then puts the draw's own state back (post_redo_state) before
++ * drawing. Does nothing at all while every effect is off. */
++static int post_note_draw(void)
++{
++    if (!d3d8_post_scene_wanted())
++        return 0;
++    if (post_draw_is_2d())
++        return !g_cur_rt ? post_back_buffer() : 0;
++    if (!g_auto_ds || g_cur_ds != g_auto_ds)
++        return 0;
++    if (g_cur_rt) {
++        if (!scene_sized(g_cur_rt->width, g_cur_rt->height))
++            return 0;
++        g_post_scene_rt = g_cur_rt;
++    } else {
++        /* 3D after the frame's 2D began is drawn over a processed picture
++         * and left as it is: processing twice would darken it twice. */
++        if (g_post_bb_done)
++            return 0;
++        g_post_bb_3d = TRUE;
++    }
++    post_note_camera();
++    return 0;
++}
++
++/* The chain ran in the middle of a draw's set-up (post_note_draw): the
++ * render target and viewports are back, the rest of what it bound is put
++ * back here -- stage textures, shaders, layout and the draw's states. A UP
++ * draw also redoes its 2D placement (redo_place). */
++static void post_redo_state(const void *verts, UINT stride, UINT count, int redo_place)
++{
++    rebind_stage_srvs(NULL);
++    d3d8_shaders_prepare_draw(g_device_state.vertex_shader);
++    if (redo_place)
++        d3d8_place_2d_draw(verts, stride, count);
++    d3d8_states_apply();
++}
++
+ static HRESULT __stdcall dev_DrawPrimitive(IDirect3DDevice8 *self, D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount)
+ {
+     (void)self;
+@@ -1952,6 +2082,8 @@
+     /* Prepare pipeline: shaders, input layout, constant buffers, render states */
+     d3d8_shaders_prepare_draw(g_device_state.vertex_shader);  /* VS, then the combiner PS or the fixed-function one */
+     d3d8_states_apply();
++    if (post_note_draw())
++        post_redo_state(NULL, 0, 0, 0);
+ 
+     rhi_set_topology(topology);
+     stage0_probe();
+@@ -1976,6 +2108,8 @@
+     /* Vertex shader: try programmable VS first, fall back to FVF fixed-function */
+     d3d8_shaders_prepare_draw(g_device_state.vertex_shader);  /* VS, then the combiner PS or the fixed-function one */
+     d3d8_states_apply();
++    if (post_note_draw())
++        post_redo_state(NULL, 0, 0, 0);
+ 
+     rhi_set_topology(topology);
+     stage0_probe();
+@@ -2265,6 +2399,8 @@
+      * draw at all. */
+     d3d8_place_2d_draw(pVertexData, VertexStreamZeroStride, vertex_count);
+     d3d8_states_apply();
++    if (post_note_draw())
++        post_redo_state(pVertexData, VertexStreamZeroStride, vertex_count, 1);
+ 
+     rhi_set_topology(topology);
+     stage0_probe();
+@@ -2322,6 +2458,8 @@
+      * draw at all. */
+     d3d8_place_2d_draw(pVertexData, VertexStreamZeroStride, NumVertices);
+     d3d8_states_apply();
++    if (post_note_draw())
++        post_redo_state(pVertexData, VertexStreamZeroStride, NumVertices, 1);
+ 
+     rhi_set_topology(topology);
+     stage0_probe();
+@@ -2593,6 +2731,19 @@
+                         ds->host_scale > 1 ? ds->host_scale : 1, tw, th);
+             return E_INVALIDARG;
+         }
++    }
++    /* Post-processing: the title is done drawing its scene into a texture
++     * of its own and is going to the back buffer to composite it and draw
++     * its 2D over it. Every 3D draw is in the texture and the device depth
++     * still holds the scene, so this is where the scene is processed. A
++     * shadow map or reflection drawn in between (a smaller target) leaves
++     * g_post_scene_rt as it is. Interpolated frames replay this call. The
++     * stage textures, which the chain disturbs, are rebound below. */
++    if (!rt && g_post_scene_rt && g_cur_rt == g_post_scene_rt &&
++        g_cur_rt->rtv && g_cur_rt->image && g_cur_rt->subresource == 0) {
++        d3d8_post_scene(g_cur_rt->image, g_cur_rt->rtv, d3d8_GetDepthSampledView(),
++                        d3d8_GetDepthImage());
++        g_post_scene_rt = NULL;
+     }
+     if (rt) IDirect3DSurface8_AddRef(pRenderTarget);
+     if (ds) IDirect3DSurface8_AddRef(pZStencilSurface);
+diff --git a/src/d3d/d3d8_display.c b/src/d3d/d3d8_display.c
+--- a/src/d3d/d3d8_display.c
++++ b/src/d3d/d3d8_display.c
+@@ -315,6 +315,35 @@
+     "Texture2D<float4> scene : register(t9);\n"
+     "Texture2D<float4> ramp : register(t10);\n"
+     "SamplerState smp : register(s9);\n"
++    /* resolve_filter = sharp: at one tap -- the window about the frame's
++     * size, fullscreen at 4x on a 1964-line panel -- a Catmull-Rom cubic
++     * in nine bilinear taps instead of one bilinear tap, which at a ratio
++     * just off 1 is a blur of its own. Larger ratios keep the box. */
++    "#if SHARP && TAPS == 1\n"
++    "float4 catmull_rom(float2 uv, float2 size, float2 texel) {\n"
++    "    float2 sp = uv * size;\n"
++    "    float2 t1 = floor(sp - 0.5) + 0.5;\n"
++    "    float2 f = sp - t1;\n"
++    "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
++    "    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
++    "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
++    "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
++    "    float2 w12 = w1 + w2;\n"
++    "    float2 c0 = (t1 - 1.0) * texel, c3 = (t1 + 2.0) * texel;\n"
++    "    float2 c12 = (t1 + w2 / w12) * texel;\n"
++    "    float4 r = 0;\n"
++    "    r += scene.SampleLevel(smp, float2(c0.x,  c0.y),  0) * w0.x  * w0.y;\n"
++    "    r += scene.SampleLevel(smp, float2(c12.x, c0.y),  0) * w12.x * w0.y;\n"
++    "    r += scene.SampleLevel(smp, float2(c3.x,  c0.y),  0) * w3.x  * w0.y;\n"
++    "    r += scene.SampleLevel(smp, float2(c0.x,  c12.y), 0) * w0.x  * w12.y;\n"
++    "    r += scene.SampleLevel(smp, float2(c12.x, c12.y), 0) * w12.x * w12.y;\n"
++    "    r += scene.SampleLevel(smp, float2(c3.x,  c12.y), 0) * w3.x  * w12.y;\n"
++    "    r += scene.SampleLevel(smp, float2(c0.x,  c3.y),  0) * w0.x  * w3.y;\n"
++    "    r += scene.SampleLevel(smp, float2(c12.x, c3.y),  0) * w12.x * w3.y;\n"
++    "    r += scene.SampleLevel(smp, float2(c3.x,  c3.y),  0) * w3.x  * w3.y;\n"
++    "    return saturate(r);\n"
++    "}\n"
++    "#endif\n"
+     "float4 ps_main(VSOut i) : SV_Target {\n"
+     /* The footprint's corner: SV_Position is the pixel's centre (x + 0.5),
+      * and the taps below already step to their own centres, so counting
+@@ -325,10 +354,14 @@
+     "    float2 base = (i.pos.xy - 0.5 - p.xy) * p.zw + r.xy;\n"
+     "    float2 step = p.zw / TAPS;\n"
+     "    float4 sum = 0;\n"
++    "#if SHARP && TAPS == 1\n"
++    "    sum = catmull_rom((base + 0.5 * step) * q.xy, 1.0 / q.xy, q.xy);\n"
++    "#else\n"
+     "    [unroll] for (int y = 0; y < TAPS; y++)\n"
+     "        [unroll] for (int x = 0; x < TAPS; x++)\n"
+     "            sum += scene.SampleLevel(smp,\n"
+     "                       (base + (float2(x, y) + 0.5) * step) * q.xy, 0);\n"
++    "#endif\n"
+     "    float4 c = sum * q.z;\n"
+     /* The title's gamma ramp (d3d8_display_set_gamma), as the console's DAC
+      * applies it at scan-out: each channel looked up in its own column. */
+@@ -440,11 +473,23 @@
+         fail("shader creation");
+     }
+     return s;
++}
++
++/* RECOMP_RESOLVE_FILTER (resolve_filter): box, or sharp. Read once. */
++static int resolve_sharp(void)
++{
++    static int sharp = -1;
++
++    if (sharp < 0) {
++        const char *v = recomp_config_lookup("RECOMP_RESOLVE_FILTER", "resolve_filter");
++        sharp = (v && strcmp(v, "sharp") == 0) ? 1 : 0;
++    }
++    return sharp;
+ }
+ 
+ static int create(UINT taps)
+ {
+-    RhiMacro macros[2];
++    RhiMacro macros[3];
+     char taps_text[16];
+     RhiBufferDesc bd;
+     RhiBlendDesc bl;
+@@ -470,8 +515,10 @@
+     snprintf(taps_text, sizeof taps_text, "%u", taps);
+     macros[0].name = "TAPS";
+     macros[0].value = taps_text;
+-    macros[1].name = NULL;
+-    macros[1].value = NULL;
++    macros[1].name = "SHARP";
++    macros[1].value = resolve_sharp() ? "1" : "0";
++    macros[2].name = NULL;
++    macros[2].value = NULL;
+ 
+     if (!(g.vs = compile_one(RHI_STAGE_VERTEX, "vs_main", "vs_4_0", macros))) return 0;
+     if (!(g.ps = compile_one(RHI_STAGE_PIXEL, "ps_main", "ps_4_0", macros))) return 0;
+diff --git a/src/d3d/d3d8_vsh.c b/src/d3d/d3d8_vsh.c
+--- a/src/d3d/d3d8_vsh.c
++++ b/src/d3d/d3d8_vsh.c
+@@ -118,6 +118,12 @@
+ static int g_bound_proj_reg = -1;
+ 
+ int d3d8_vsh_bound_uses_projection(void) { return g_bound_proj_reg >= 0; }
++
++/* The register itself: the first of the four the bound program writes oPos
++ * from, when it is one of the title's projection registers -- per program,
++ * from its microcode (VshCacheEntry.proj_reg) -- or -1. Post-processing
++ * reads the camera from it, frame interpolation the matrix it blends. */
++int d3d8_vsh_bound_proj_reg(void) { return g_bound_proj_reg; }
+ 
+ /* Whether the projection the bound program reads is orthographic right now.
+  *
+diff --git a/src/d3d/d3d8_vsh.h b/src/d3d/d3d8_vsh.h
+--- a/src/d3d/d3d8_vsh.h
++++ b/src/d3d/d3d8_vsh.h
+@@ -272,6 +272,9 @@
+  * the projection's first column. False means it draws in screen
+  * coordinates of its own -- the HUD, a menu, a full-screen quad. */
+ int  d3d8_vsh_bound_uses_projection(void);
++/* The projection register the bound program writes oPos from (the first of
++ * four), or -1: d3d8_vsh_bound_uses_projection's register. */
++int  d3d8_vsh_bound_proj_reg(void);
+ /* ... and whether that projection, as uploaded right now, is orthographic:
+  * a constant w row. A HUD drawn through the 3D programs looks like this. */
+ int  d3d8_vsh_bound_projection_is_ortho(void);
+diff --git a/src/d3d/d3d8_post.c b/src/d3d/d3d8_post.c
+new file mode 100644
+--- /dev/null
++++ b/src/d3d/d3d8_post.c
+@@ -0,0 +1,962 @@
++/* d3d8_post.c: the post-processing chain (d3d8_post.h). Written against
++ * rhi.h only, in the shape of d3d8_display.c and d3d8_depthcopy.c: a pass
++ * is one oversized triangle, its constants a dynamic buffer at pixel b7, its
++ * inputs in slots t0-t2 and t8-t10 with the linear sampler at s8.
++ *
++ * The chain at RECOMP_RES_SCALE=4 (scene 2560x1920; half is 1280x960):
++ *
++ *   copy       scene -> S (the title's format, full)            19.7 MB
++ *   linearize  device depth -> Z (R32_FLOAT, half, nearest)       4.9 MB
++ *   gtao       Z -> O (R8_UNORM, half)                            1.2 MB
++ *   blur       O, Z -> O2 (R8_UNORM, half, 4x4 bilateral)         1.2 MB
++ *   bloom      S -> B0 (half) -> B1 .. B4 (1/32), then back up
++ *              additively (R11G11B10_FLOAT; RGBA16F if refused)   6.6 MB
++ *   apply      S, O2, Z, depth, B0, LUT -> the title's texture
++ *   grade      (post_grade_scope = all) scene -> G at present    19.7 MB
++ *   LUT        33^3 RGBA16_UNORM                                  0.3 MB
++ *
++ * About 34 MB with AO, bloom and a LUT on at 4x (the copy is shared), plus
++ * 19.7 MB for the grade at present. Only what is switched on is made; with
++ * everything off nothing here is allocated and d3d8_post_scene returns
++ * before touching the device.
++ */
++#include "d3d8_post.h"
++#include "recomp_config.h"
++
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "d3d8_post_hlsl.h"         /* kPostSource, from d3d8_post.hlsl */
++
++#define BLOOM_LEVELS   5
++#define CB_RING        16
++#define CAMERA_SLOTS   32
++#define LUT_MAX        65
++
++enum { F_AO = 1, F_BLOOM = 2, F_LUT = 4, F_GRADE = 8, F_CAS = 16, F_DEBUG_AO = 32,
++       F_DEBUG_BLOOM = 64, F_VARIANTS = 128 };
++enum { P_LINEARIZE, P_GTAO, P_AO_BLUR, P_BLOOM_PRE, P_BLOOM_DOWN, P_BLOOM_UP, P_COUNT };
++
++static const char *const k_pass_macro[P_COUNT] = {
++    "PASS_LINEARIZE", "PASS_GTAO", "PASS_AO_BLUR",
++    "PASS_BLOOM_PRE", "PASS_BLOOM_DOWN", "PASS_BLOOM_UP"
++};
++
++typedef struct {
++    float out[4], src[4], lin[4], proj[4], ao[4], bloom[4], grade[4], misc[4],
++          dom0[4], dom1[4];
++} PostConstants;                        /* 160 bytes: a multiple of 16 */
++
++typedef struct {
++    RhiImage *img;
++    RhiView  *srv, *rtv;
++    uint32_t  w, h;
++    RhiFormat fmt;
++} Target;
++
++/* What one 3D draw said about the camera (d3d8_post_note_camera). */
++typedef struct {
++    double A, B;                        /* row z = A * row w + (0, 0, 0, B) */
++    double p00, p11, pxz, pyz;
++    double lin_a, lin_b;                /* view z = lin_b / (d - lin_a) */
++} Camera;
++
++/* ------------------------------------------------------------- settings */
++
++static struct {
++    int    read;
++    int    ao;
++    double ao_strength, ao_radius, ao_falloff;
++    int    bloom;
++    double bloom_strength, bloom_threshold, bloom_knee;
++    char   lut[512];
++    double lut_strength;
++    int    grade_all;
++    double saturation, contrast, gamma;
++    double sharpen;
++    int    sharpen_radius;              /* RECOMP_POST_SHARPEN_RADIUS: testing */
++    int    debug;                       /* RECOMP_POST_DEBUG: 1 ao, 2 bloom, 3 depth */
++    int    repeat;                      /* RECOMP_POST_REPEAT: timing only */
++} s;
++
++static double clampd(double v, double lo, double hi)
++{
++    return v < lo ? lo : (v > hi ? hi : v);
++}
++
++static void read_settings(void)
++{
++    const char *v;
++
++    if (s.read)
++        return;
++    s.read = 1;
++    s.ao              = recomp_config_bool("RECOMP_POST_AO", "post_ao", 0);
++    s.ao_strength     = clampd(recomp_config_float("RECOMP_POST_AO_STRENGTH",
++                                                   "post_ao_strength", 0.5), 0.0, 1.0);
++    s.ao_radius       = recomp_config_float("RECOMP_POST_AO_RADIUS", "post_ao_radius", 0.0);
++    if (s.ao_radius < 0.0)
++        s.ao_radius = 0.0;              /* 0: auto, from the camera (camera_radius) */
++    s.ao_falloff      = 0.6;
++    s.bloom           = recomp_config_bool("RECOMP_POST_BLOOM", "post_bloom", 0);
++    s.bloom_strength  = clampd(recomp_config_float("RECOMP_POST_BLOOM_STRENGTH",
++                                                   "post_bloom_strength", 0.06), 0.0, 1.0);
++    s.bloom_threshold = clampd(recomp_config_float("RECOMP_POST_BLOOM_THRESHOLD",
++                                                   "post_bloom_threshold", 0.8), 0.0, 1.0);
++    s.bloom_knee      = 0.1;
++    v = recomp_config_lookup("RECOMP_POST_LUT", "post_lut");
++    snprintf(s.lut, sizeof s.lut, "%s", (v && strcmp(v, "off") != 0) ? v : "");
++    s.lut_strength    = clampd(recomp_config_float("RECOMP_POST_LUT_STRENGTH",
++                                                   "post_lut_strength", 1.0), 0.0, 1.0);
++    v = recomp_config_lookup("RECOMP_POST_GRADE_SCOPE", "post_grade_scope");
++    s.grade_all       = v && strcmp(v, "all") == 0;
++    s.saturation      = clampd(recomp_config_float("RECOMP_POST_SATURATION",
++                                                   "post_saturation", 1.0), 0.0, 2.0);
++    s.contrast        = clampd(recomp_config_float("RECOMP_POST_CONTRAST",
++                                                   "post_contrast", 1.0), 0.5, 1.5);
++    s.gamma           = clampd(recomp_config_float("RECOMP_POST_GAMMA",
++                                                   "post_gamma", 1.0), 0.5, 2.0);
++    s.sharpen         = clampd(recomp_config_float("RECOMP_POST_SHARPEN",
++                                                   "post_sharpen", 0.0), 0.0, 1.0);
++    /* Testing only, from the environment: RECOMP_POST_DEBUG=ao shows the
++     * occlusion alone (white is none), =bloom the glow alone, =depth the
++     * view distance (red where the depth reads as the sky);
++     * RECOMP_POST_SHARPEN_RADIUS=<1-4> spreads CAS's neighbours; and
++     * RECOMP_POST_REPEAT=<n> (up to 1000) runs the chain n times a frame,
++     * which is how its cost is measured: replay a capture with --loops and
++     * compare the wall time with n = 1 (the time grows by n - 1 chains). */
++    v = getenv("RECOMP_POST_DEBUG");
++    s.debug = !v ? 0 : strcmp(v, "ao") == 0 ? 1 : strcmp(v, "bloom") == 0 ? 2 :
++              strcmp(v, "depth") == 0 ? 3 : 0;
++    v = getenv("RECOMP_POST_SHARPEN_RADIUS");
++    s.sharpen_radius = v ? atoi(v) : 1;
++    if (s.sharpen_radius < 1) s.sharpen_radius = 1;
++    if (s.sharpen_radius > 4) s.sharpen_radius = 4;
++    v = getenv("RECOMP_POST_REPEAT");
++    s.repeat = v ? atoi(v) : 1;
++    if (s.repeat < 1) s.repeat = 1;
++    if (s.repeat > 1000) s.repeat = 1000;
++    if (s.ao || s.bloom || s.lut[0] || s.sharpen > 0.0 ||
++        s.saturation != 1.0 || s.contrast != 1.0 || s.gamma != 1.0)
++        fprintf(stderr, "[POST] ao %s (%.2f, radius %s), bloom %s (%.2f over %.2f), "
++                "lut %s, grade %s (sat %.2f contrast %.2f gamma %.2f), sharpen %.2f\n",
++                s.ao ? "on" : "off", s.ao_strength, s.ao_radius > 0.0 ? "set" : "auto",
++                s.bloom ? "on" : "off", s.bloom_strength, s.bloom_threshold,
++                s.lut[0] ? s.lut : "off", s.grade_all ? "everything" : "the scene",
++                s.saturation, s.contrast, s.gamma, s.sharpen);
++}
++
++static int grade_on(void)
++{
++    return s.saturation != 1.0 || s.contrast != 1.0 || s.gamma != 1.0;
++}
++
++/* ---------------------------------------------------------------- state */
++
++static struct {
++    RhiShader      *vs;
++    RhiShader      *ps[P_COUNT];
++    RhiShader      *apply[F_VARIANTS];
++    unsigned char   pass_tried[P_COUNT], apply_tried[F_VARIANTS];
++    RhiBuffer      *cb[CB_RING];
++    unsigned        cb_next;
++    RhiBlendState  *opaque, *add;
++    RhiDepthState  *nodepth;
++    RhiRasterState *raster;
++    RhiSampler     *linear;
++    int             tried, failed;
++
++    Target          copy, lz, ao, ao2, bloom[BLOOM_LEVELS], graded;
++    RhiFormat       bloom_fmt;
++    int             bloom_levels;
++
++    RhiImage       *lut_img;
++    RhiView        *lut_srv;
++    int             lut_tried, lut_size;
++    float           dom0[3], dom1[3];
++
++    Camera          cams[CAMERA_SLOTS];
++    int             ncams;
++    int             said_no_camera, said_format, said_depth_size;
++    double          radius_auto;
++} g;
++
++static void fail(const char *what)
++{
++    g.failed = 1;
++    fprintf(stderr, "[POST] %s failed; post-processing is off for this run\n", what);
++    fflush(stderr);
++}
++
++static RhiShader *compile(uint32_t stage, const RhiMacro *macros, const char *name)
++{
++    RhiShaderSource src;
++    RhiShader *sh;
++    char err[2048];
++
++    memset(&src, 0, sizeof src);
++    src.hlsl = kPostSource;
++    src.len = sizeof kPostSource - 1;
++    src.name = name;
++    src.macros = macros;
++    src.entry = stage == RHI_STAGE_VERTEX ? "vs_main" : "ps_main";
++    src.target = stage == RHI_STAGE_VERTEX ? "vs_4_0" : "ps_4_0";
++    src.optimize = 1;
++    err[0] = 0;
++    sh = rhi_shader_create(stage, &src, err, sizeof err);
++    if (!sh && err[0])
++        fprintf(stderr, "[POST] %s: %s\n", name, err);
++    return sh;
++}
++
++static RhiShader *pass_shader(int pass)
++{
++    RhiMacro m[2];
++
++    if (g.ps[pass] || g.pass_tried[pass])
++        return g.ps[pass];
++    g.pass_tried[pass] = 1;
++    m[0].name = k_pass_macro[pass];
++    m[0].value = "1";
++    m[1].name = NULL;
++    m[1].value = NULL;
++    if (!(g.ps[pass] = compile(RHI_STAGE_PIXEL, m, k_pass_macro[pass])))
++        fprintf(stderr, "[POST] the %s pass could not be built; it is skipped\n",
++                k_pass_macro[pass]);
++    return g.ps[pass];
++}
++
++static RhiShader *apply_shader(unsigned flags)
++{
++    RhiMacro m[8];
++    int n = 0;
++
++    if (g.apply[flags] || g.apply_tried[flags])
++        return g.apply[flags];
++    g.apply_tried[flags] = 1;
++    m[n].name = "PASS_APPLY"; m[n++].value = "1";
++    if (flags & F_AO)    { m[n].name = "USE_AO";    m[n++].value = "1"; }
++    if (flags & F_BLOOM) { m[n].name = "USE_BLOOM"; m[n++].value = "1"; }
++    if (flags & F_LUT)   { m[n].name = "USE_LUT";   m[n++].value = "1"; }
++    if (flags & F_GRADE) { m[n].name = "USE_GRADE"; m[n++].value = "1"; }
++    if (flags & F_CAS)   { m[n].name = "USE_CAS";   m[n++].value = "1"; }
++    if (flags & (F_DEBUG_AO | F_DEBUG_BLOOM)) {
++        m[n].name = "USE_DEBUG";
++        m[n++].value = (flags & F_DEBUG_BLOOM) ? "2" : s.debug == 3 ? "3" : "1";
++    }
++    m[n].name = NULL;
++    m[n].value = NULL;
++    if (!(g.apply[flags] = compile(RHI_STAGE_PIXEL, m, "post_apply")))
++        fprintf(stderr, "[POST] the apply pass (0x%X) could not be built\n", flags);
++    return g.apply[flags];
++}
++
++static int create(void)
++{
++    RhiBufferDesc bd;
++    RhiBlendDesc bl;
++    RhiDepthDesc ds;
++    RhiRasterDesc rd;
++    RhiSamplerDesc sm;
++    int i;
++
++    if (g.failed) return 0;
++    if (g.tried) return 1;
++    if (!rhi_device_ready()) return 0;
++    g.tried = 1;
++
++    if (!(g.vs = compile(RHI_STAGE_VERTEX, NULL, "post_vs"))) { fail("the vertex shader"); return 0; }
++
++    memset(&bd, 0, sizeof bd);
++    bd.size = sizeof(PostConstants);
++    bd.usage = RHI_USAGE_DYNAMIC;
++    bd.bind = RHI_BIND_UNIFORM;
++    bd.cpu_access = RHI_CPU_WRITE;
++    /* A ring, one buffer a pass, rather than one buffer mapped with
++     * WRITE_DISCARD a dozen times between two draws. */
++    for (i = 0; i < CB_RING; i++)
++        if (!(g.cb[i] = rhi_buffer_create(&bd, NULL))) { fail("CreateBuffer"); return 0; }
++
++    memset(&bl, 0, sizeof bl);
++    bl.write_mask = RHI_WRITE_ALL;
++    if (!(g.opaque = rhi_blend_state_create(&bl))) { fail("CreateBlendState"); return 0; }
++    bl.enable = 1;
++    bl.src = bl.src_alpha = RHI_BLEND_ONE;
++    bl.dst = bl.dst_alpha = RHI_BLEND_ONE;
++    bl.op = bl.op_alpha = RHI_BLEND_OP_ADD;
++    if (!(g.add = rhi_blend_state_create(&bl))) { fail("CreateBlendState (add)"); return 0; }
++
++    memset(&ds, 0, sizeof ds);
++    if (!(g.nodepth = rhi_depth_state_create(&ds))) { fail("CreateDepthStencilState"); return 0; }
++
++    memset(&rd, 0, sizeof rd);
++    rd.fill = RHI_FILL_SOLID;
++    rd.cull = RHI_CULL_NONE;
++    rd.depth_clip = 1;
++    if (!(g.raster = rhi_raster_state_create(&rd))) { fail("CreateRasterizerState"); return 0; }
++
++    memset(&sm, 0, sizeof sm);
++    sm.filter = RHI_FILTER_LINEAR;
++    sm.address_u = sm.address_v = sm.address_w = RHI_ADDRESS_CLAMP;
++    sm.compare = RHI_CMP_NEVER;
++    sm.max_lod = 3.402823466e+38f;
++    if (!(g.linear = rhi_sampler_create(&sm))) { fail("CreateSamplerState"); return 0; }
++    return 1;
++}
++
++/* -------------------------------------------------------------- targets */
++
++static void target_free(Target *t)
++{
++    if (t->rtv) rhi_view_destroy(t->rtv);
++    if (t->srv) rhi_view_destroy(t->srv);
++    if (t->img) rhi_image_destroy(t->img);
++    memset(t, 0, sizeof *t);
++}
++
++/* A 2D image of this size and format, sampled and (rt) rendered to. Kept
++ * while the size and format stay the same. */
++static int target_get(Target *t, uint32_t w, uint32_t h, RhiFormat fmt, int rt)
++{
++    RhiImageDesc d;
++    RhiViewDesc vd;
++
++    if (t->img && t->w == w && t->h == h && t->fmt == fmt)
++        return 1;
++    target_free(t);
++    memset(&d, 0, sizeof d);
++    d.type = RHI_IMAGE_2D;
++    d.width = w;
++    d.height = h;
++    d.depth = 1;
++    d.mip_levels = 1;
++    d.format = fmt;
++    d.samples = 1;
++    d.usage = RHI_USAGE_DEFAULT;
++    d.bind = RHI_BIND_SAMPLED | (rt ? RHI_BIND_RENDER_TARGET : 0);
++    if (!(t->img = rhi_image_create(&d, NULL)))
++        return 0;
++    memset(&vd, 0, sizeof vd);
++    vd.dim = RHI_VIEW_DIM_2D;
++    vd.mip_count = 1;
++    vd.layer_count = 1;
++    t->srv = rhi_view_create(t->img, RHI_VIEW_SAMPLED, &vd);
++    t->rtv = rt ? rhi_view_create(t->img, RHI_VIEW_RENDER_TARGET, &vd) : NULL;
++    if (!t->srv || (rt && !t->rtv)) {
++        target_free(t);
++        return 0;
++    }
++    t->w = w;
++    t->h = h;
++    t->fmt = fmt;
++    return 1;
++}
++
++static RhiFormat bloom_format(void)
++{
++    /* R11G11B10_FLOAT renders and blends on MoltenVK and D3D11; asked
++     * rather than assumed, with RGBA16F the fallback. */
++    if (!g.bloom_fmt)
++        g.bloom_fmt = rhi_sample_count_supported(RHI_FORMAT_R11G11B10_FLOAT, 1)
++                    ? RHI_FORMAT_R11G11B10_FLOAT : RHI_FORMAT_R16G16B16A16_FLOAT;
++    return g.bloom_fmt;
++}
++
++/* ------------------------------------------------------------------ LUT */
++
++/* An Adobe/Resolve .cube file: TITLE, LUT_3D_SIZE N, optional DOMAIN_MIN and
++ * DOMAIN_MAX, then N^3 lines of "r g b" with red changing fastest. Into a
++ * 3D image with x = red, y = green, z = blue, so the file's order is the
++ * image's. A 1D LUT (LUT_1D_SIZE) is refused. */
++static int lut_load(const char *path)
++{
++    FILE *f;
++    char line[512];
++    int n = 0, count = 0, total = 0, bad = 0;
++    float dmin[3] = { 0, 0, 0 }, dmax[3] = { 1, 1, 1 };
++    uint16_t *texels = NULL;
++    RhiImageDesc d;
++    RhiSubresourceData init;
++    RhiViewDesc vd;
++    int i;
++
++    f = fopen(path, "r");
++    if (!f) {
++        /* Relative to the game's folder, where a player would put it. */
++        const char *dir = recomp_config_lookup("RECOMP_GAME_DIR", "game_dir");
++        char alt[1024];
++        if (dir && *dir && path[0] != '/' && path[0] != '\\') {
++            snprintf(alt, sizeof alt, "%s/%s", dir, path);
++            f = fopen(alt, "r");
++        }
++    }
++    if (!f) {
++        fprintf(stderr, "[POST] LUT %s: cannot open it; no LUT\n", path);
++        return 0;
++    }
++    while (fgets(line, sizeof line, f)) {
++        char *p = line;
++        float r, gg, b;
++
++        while (*p == ' ' || *p == '\t') p++;
++        if (*p == '#' || *p == '\r' || *p == '\n' || *p == 0)
++            continue;
++        if (strncmp(p, "TITLE", 5) == 0)
++            continue;
++        if (strncmp(p, "LUT_1D_SIZE", 11) == 0) {
++            fprintf(stderr, "[POST] LUT %s is 1D; only 3D LUTs are read\n", path);
++            bad = 1;
++            break;
++        }
++        if (strncmp(p, "LUT_3D_SIZE", 11) == 0) {
++            n = atoi(p + 11);
++            if (n < 2 || n > LUT_MAX) {
++                fprintf(stderr, "[POST] LUT %s: size %d (2 to %d)\n", path, n, LUT_MAX);
++                bad = 1;
++                break;
++            }
++            total = n * n * n;
++            texels = (uint16_t *)calloc((size_t)total * 4, sizeof *texels);
++            if (!texels) { bad = 1; break; }
++            continue;
++        }
++        if (strncmp(p, "DOMAIN_MIN", 10) == 0) {
++            sscanf(p + 10, "%f %f %f", &dmin[0], &dmin[1], &dmin[2]);
++            continue;
++        }
++        if (strncmp(p, "DOMAIN_MAX", 10) == 0) {
++            sscanf(p + 10, "%f %f %f", &dmax[0], &dmax[1], &dmax[2]);
++            continue;
++        }
++        if (sscanf(p, "%f %f %f", &r, &gg, &b) != 3)
++            continue;                   /* another keyword: ignored */
++        if (!texels || count >= total) { bad = 1; break; }
++        texels[count * 4 + 0] = (uint16_t)(clampd(r, 0.0, 1.0) * 65535.0 + 0.5);
++        texels[count * 4 + 1] = (uint16_t)(clampd(gg, 0.0, 1.0) * 65535.0 + 0.5);
++        texels[count * 4 + 2] = (uint16_t)(clampd(b, 0.0, 1.0) * 65535.0 + 0.5);
++        texels[count * 4 + 3] = 65535;
++        count++;
++    }
++    fclose(f);
++    if (bad || !texels || count != total) {
++        if (!bad)
++            fprintf(stderr, "[POST] LUT %s: %d entries for a %d^3 LUT\n", path, count, n);
++        free(texels);
++        return 0;
++    }
++    for (i = 0; i < 3; i++) {
++        if (dmax[i] <= dmin[i]) { dmin[i] = 0.0f; dmax[i] = 1.0f; }
++        g.dom0[i] = dmin[i];
++        g.dom1[i] = 1.0f / (dmax[i] - dmin[i]);
++    }
++
++    memset(&d, 0, sizeof d);
++    d.type = RHI_IMAGE_3D;
++    d.width = d.height = d.depth = (uint32_t)n;
++    d.mip_levels = 1;
++    d.format = RHI_FORMAT_R16G16B16A16_UNORM;
++    d.samples = 1;
++    d.usage = RHI_USAGE_IMMUTABLE;
++    d.bind = RHI_BIND_SAMPLED;
++    init.data = texels;
++    init.row_pitch = (uint32_t)n * 8u;
++    init.slice_pitch = (uint32_t)(n * n) * 8u;
++    g.lut_img = rhi_image_create(&d, &init);
++    free(texels);
++    if (!g.lut_img) {
++        fprintf(stderr, "[POST] LUT %s: the 3D image could not be made\n", path);
++        return 0;
++    }
++    memset(&vd, 0, sizeof vd);
++    vd.dim = RHI_VIEW_DIM_3D;
++    vd.mip_count = 1;
++    vd.layer_count = 1;
++    if (!(g.lut_srv = rhi_view_create(g.lut_img, RHI_VIEW_SAMPLED, &vd))) {
++        rhi_image_destroy(g.lut_img);
++        g.lut_img = NULL;
++        return 0;
++    }
++    g.lut_size = n;
++    fprintf(stderr, "[POST] LUT %s: %d^3\n", path, n);
++    return 1;
++}
++
++static int lut_ready(void)
++{
++    if (!s.lut[0])
++        return 0;
++    if (!g.lut_tried) {
++        g.lut_tried = 1;
++        lut_load(s.lut);
++    }
++    return g.lut_srv != NULL;
++}
++
++/* --------------------------------------------------------------- camera */
++
++/* The four registers a program writes oPos from, M = P * X, X the world-
++ * view (affine) and P a perspective projection
++ *     P00  0   Pxz  0
++ *     0    P11 Pyz  0
++ *     0    0   A    B
++ *     0    0   1    0
++ * (the D3DX left-handed projection transposed, as programs DP4 by it). The
++ * w row of M is X's z row, and M's z row is A times it plus (0,0,0,B), for
++ * any world matrix: A and B are exact. The focal lengths take the world
++ * matrix to scale uniformly (|X row x| = |X row z|); the level, drawn with
++ * an identity world, does. An orthographic M (w row 0,0,0,1) says nothing
++ * about a camera and is skipped, as is anything else that is not this
++ * shape. */
++void d3d8_post_note_camera(const float m[16], float c58z, float c59z, float zscale)
++{
++    double mw[3], ww, A, B, rz, rz2, kx[3], ky[3], pxz, pyz, p00, p11, m1, m0;
++    Camera *c;
++    int i;
++
++    if (g.ncams >= CAMERA_SLOTS || zscale <= 0.0f)
++        return;
++    for (i = 0; i < 3; i++)
++        mw[i] = m[12 + i];
++    ww = mw[0] * mw[0] + mw[1] * mw[1] + mw[2] * mw[2];
++    if (ww < 1e-12)
++        return;
++    A = (m[8] * mw[0] + m[9] * mw[1] + m[10] * mw[2]) / ww;
++    rz = 0.0;
++    rz2 = 0.0;
++    for (i = 0; i < 3; i++) {
++        double e = m[8 + i] - A * mw[i];
++        rz += e * e;
++        rz2 += (double)m[8 + i] * m[8 + i];
++    }
++    if (rz > 1e-8 * (rz2 + 1e-12))
++        return;                         /* not z = A w + B: not this projection */
++    B = m[11] - A * m[15];
++    if (fabs(B) < 1e-12 || fabs(A) < 1e-12)
++        return;
++    pxz = (m[0] * mw[0] + m[1] * mw[1] + m[2] * mw[2]) / ww;
++    pyz = (m[4] * mw[0] + m[5] * mw[1] + m[6] * mw[2]) / ww;
++    for (i = 0; i < 3; i++) {
++        kx[i] = m[0 + i] - pxz * mw[i];
++        ky[i] = m[4 + i] - pyz * mw[i];
++    }
++    p00 = sqrt((kx[0] * kx[0] + kx[1] * kx[1] + kx[2] * kx[2]) / ww);
++    p11 = sqrt((ky[0] * ky[0] + ky[1] * ky[1] + ky[2] * ky[2]) / ww);
++    if (p00 < 1e-6 || p11 < 1e-6)
++        return;
++    m1 = c58z / zscale;
++    m0 = c59z / zscale;
++    c = &g.cams[g.ncams++];
++    c->A = A;
++    c->B = B;
++    c->p00 = p00;
++    c->p11 = p11;
++    c->pxz = pxz;
++    c->pyz = pyz;
++    c->lin_a = m0 + m1 * A;
++    c->lin_b = m1 * B;
++}
++
++/* The frame's camera: the (A, B, P11) most of its draws agree on. */
++static int camera_pick(Camera *out)
++{
++    int i, j, best = -1, best_n = 0;
++
++    for (i = 0; i < g.ncams; i++) {
++        const Camera *a = &g.cams[i];
++        int n = 0;
++        for (j = 0; j < g.ncams; j++) {
++            const Camera *b = &g.cams[j];
++            if (fabs(a->A - b->A) <= 1e-4 * fabs(a->A) && fabs(a->B - b->B) <= 1e-4 * fabs(a->B) &&
++                fabs(a->p11 - b->p11) <= 1e-3 * a->p11)
++                n++;
++        }
++        if (n > best_n) {
++            best_n = n;
++            best = i;
++        }
++    }
++    if (best < 0)
++        return 0;
++    *out = g.cams[best];
++    /* Near and far, said once and whenever they change much. */
++    {
++        static double last_near, last_far;
++        double zn = -out->B / out->A, zf = out->B / (1.0 - out->A);
++        if (fabs(zn - last_near) > 0.01 * fabs(zn) || fabs(zf - last_far) > 0.01 * fabs(zf)) {
++            last_near = zn;
++            last_far = zf;
++            fprintf(stderr, "[POST] camera: near %g far %g, P00 %.4f P11 %.4f "
++                    "(%d of %d draws agree); depth to view z: %g / (d - %g)\n",
++                    zn, zf, out->p00, out->p11, best_n, g.ncams, out->lin_b, out->lin_a);
++        }
++    }
++    return 1;
++}
++
++/* The AO radius in view units: the setting, or 5 times the near plane, at
++ * most 1% of the far one. The Cat in the Hat's planes are 150 and 500000 mm
++ * in every level (docs/agents/render-internals.md), so this is 750 mm: a
++ * far plane fixed at 500 m says nothing about a room's size, the near plane
++ * is set for how close the camera comes. A starting point, tuned by eye. */
++static double camera_radius(const Camera *c)
++{
++    double zn = -c->B / c->A, zf = c->B / (1.0 - c->A), r;
++
++    if (s.ao_radius > 0.0)
++        return s.ao_radius;
++    r = 5.0 * zn;
++    if (r > 0.01 * zf)
++        r = 0.01 * zf;
++    if (fabs(r - g.radius_auto) > 0.01 * r) {
++        g.radius_auto = r;
++        fprintf(stderr, "[POST] AO radius %g (auto; post_ao_radius sets it)\n", r);
++    }
++    return r;
++}
++
++void d3d8_post_frame_done(void)
++{
++    g.ncams = 0;
++}
++
++/* --------------------------------------------------------------- passes */
++
++typedef struct { uint32_t slot; RhiView *view; } Bind;
++
++static void draw(RhiView *rtv, uint32_t w, uint32_t h, RhiShader *ps, const PostConstants *k,
++                 const Bind *binds, int nbinds, RhiBlendState *blend)
++{
++    float factor[4] = { 1, 1, 1, 1 };
++    RhiBuffer *cb = g.cb[g.cb_next++ % CB_RING];
++    RhiViewport vp;
++    void *mapped;
++    int i;
++
++    if ((mapped = rhi_buffer_map(cb, RHI_MAP_WRITE_DISCARD)) != NULL) {
++        memcpy(mapped, k, sizeof *k);
++        rhi_buffer_unmap(cb);
++    }
++    vp.x = 0.0f;
++    vp.y = 0.0f;
++    vp.width = (float)w;
++    vp.height = (float)h;
++    vp.min_depth = 0.0f;
++    vp.max_depth = 1.0f;
++    rhi_set_render_target(rtv, NULL);
++    rhi_set_viewports(1, &vp);
++    rhi_set_vertex_layout(NULL);
++    rhi_set_topology(RHI_TOPOLOGY_TRIANGLES);
++    rhi_set_shader(RHI_STAGE_VERTEX, g.vs);
++    rhi_set_shader(RHI_STAGE_PIXEL, ps);
++    rhi_set_uniform_buffers(RHI_STAGE_PIXEL, 7, 1, &cb);
++    for (i = 0; i < nbinds; i++)
++        rhi_set_textures(binds[i].slot, 1, &binds[i].view);
++    rhi_set_samplers(8, 1, &g.linear);
++    rhi_set_blend_state(blend, factor, 0xFFFFFFFF);
++    rhi_set_depth_state(g.nodepth, 0);
++    rhi_set_raster_state(g.raster);
++    rhi_draw(3, 0);
++    /* Nothing of ours stays bound: each of these is a render target again
++     * in the next pass, or the next frame. */
++    for (i = 0; i < nbinds; i++) {
++        RhiView *none = NULL;
++        rhi_set_textures(binds[i].slot, 1, &none);
++    }
++}
++
++static void set_size(float v[4], uint32_t w, uint32_t h)
++{
++    v[0] = 1.0f / (float)w;
++    v[1] = 1.0f / (float)h;
++    v[2] = (float)w;
++    v[3] = (float)h;
++}
++
++static void fill_common(PostConstants *k, const Camera *cam, double radius, uint32_t half_h)
++{
++    memset(k, 0, sizeof *k);
++    if (cam) {
++        k->lin[0] = (float)cam->lin_a;
++        k->lin[1] = (float)cam->lin_b;
++        k->lin[2] = (float)(cam->B / (1.0 - cam->A) * 4.0);      /* the sky: past far */
++        k->proj[0] = (float)(1.0 / cam->p00);
++        k->proj[1] = (float)(1.0 / cam->p11);
++        k->proj[2] = (float)cam->pxz;
++        k->proj[3] = (float)cam->pyz;
++    }
++    k->ao[0] = (float)radius;
++    k->ao[1] = (float)s.ao_strength;
++    k->ao[2] = 0.035f * (float)half_h;                         /* at most 3.5% of the height */
++    k->ao[3] = (float)s.ao_falloff;
++    k->bloom[0] = (float)pow(s.bloom_threshold, 2.2);          /* the threshold is display-encoded */
++    k->bloom[1] = (float)s.bloom_knee;
++    k->bloom[2] = (float)s.bloom_strength;
++    k->bloom[3] = 1.0f;
++    k->grade[0] = (float)s.saturation;
++    k->grade[1] = (float)s.contrast;
++    k->grade[2] = (float)(1.0 / s.gamma);
++    k->grade[3] = (float)s.lut_strength;
++    k->misc[0] = (float)s.sharpen;
++    k->misc[1] = (float)(g.lut_size ? g.lut_size : 2);
++    k->misc[2] = (float)s.sharpen_radius;
++    k->dom0[0] = g.dom0[0]; k->dom0[1] = g.dom0[1]; k->dom0[2] = g.dom0[2];
++    k->dom1[0] = g.lut_size ? g.dom1[0] : 1.0f;
++    k->dom1[1] = g.lut_size ? g.dom1[1] : 1.0f;
++    k->dom1[2] = g.lut_size ? g.dom1[2] : 1.0f;
++}
++
++int d3d8_post_scene_wanted(void)
++{
++    read_settings();
++    if (g.failed)
++        return 0;
++    return s.ao || s.bloom || s.sharpen > 0.0 ||
++           (!s.grade_all && (s.lut[0] || grade_on()));
++}
++
++/* The AO into g.ao2 (and the linear depth into g.lz). 0 if it could not
++ * run this frame. */
++static int run_ao(RhiView *depth, uint32_t w, uint32_t h, const Camera *cam)
++{
++    uint32_t hw = (w + 1) / 2, hh = (h + 1) / 2;
++    PostConstants k;
++    Bind b[2];
++    RhiShader *lin = pass_shader(P_LINEARIZE), *ao = pass_shader(P_GTAO),
++              *blur = pass_shader(P_AO_BLUR);
++
++    if (!lin || !ao || !blur || !depth)
++        return 0;
++    if (!target_get(&g.lz, hw, hh, RHI_FORMAT_R32_FLOAT, 1) ||
++        !target_get(&g.ao, hw, hh, RHI_FORMAT_R8_UNORM, 1) ||
++        !target_get(&g.ao2, hw, hh, RHI_FORMAT_R8_UNORM, 1))
++        return 0;
++
++    fill_common(&k, cam, camera_radius(cam), hh);
++    set_size(k.out, hw, hh);
++    set_size(k.src, w, h);
++    b[0].slot = 9; b[0].view = depth;
++    draw(g.lz.rtv, hw, hh, lin, &k, b, 1, g.opaque);
++
++    set_size(k.src, hw, hh);
++    b[0].slot = 9; b[0].view = g.lz.srv;
++    draw(g.ao.rtv, hw, hh, ao, &k, b, 1, g.opaque);
++
++    b[0].slot = 9;  b[0].view = g.ao.srv;
++    b[1].slot = 10; b[1].view = g.lz.srv;
++    draw(g.ao2.rtv, hw, hh, blur, &k, b, 2, g.opaque);
++    return 1;
++}
++
++/* The bloom into g.bloom[0]. 0 if it could not run. */
++static int run_bloom(uint32_t w, uint32_t h)
++{
++    RhiShader *pre = pass_shader(P_BLOOM_PRE), *down = pass_shader(P_BLOOM_DOWN),
++              *up = pass_shader(P_BLOOM_UP);
++    RhiFormat fmt = bloom_format();
++    PostConstants k;
++    Bind b[1];
++    uint32_t lw = (w + 1) / 2, lh = (h + 1) / 2;
++    int n, i;
++
++    if (!pre || !down || !up)
++        return 0;
++    for (n = 0; n < BLOOM_LEVELS && lw >= 8 && lh >= 8; n++) {
++        if (!target_get(&g.bloom[n], lw, lh, fmt, 1))
++            return 0;
++        lw = (lw + 1) / 2;
++        lh = (lh + 1) / 2;
++    }
++    if (n < 2)
++        return 0;
++    g.bloom_levels = n;
++
++    fill_common(&k, NULL, 0.0, 1);
++    set_size(k.out, g.bloom[0].w, g.bloom[0].h);
++    set_size(k.src, w, h);
++    b[0].slot = 9; b[0].view = g.copy.srv;
++    draw(g.bloom[0].rtv, g.bloom[0].w, g.bloom[0].h, pre, &k, b, 1, g.opaque);
++
++    for (i = 1; i < n; i++) {
++        set_size(k.out, g.bloom[i].w, g.bloom[i].h);
++        set_size(k.src, g.bloom[i - 1].w, g.bloom[i - 1].h);
++        b[0].view = g.bloom[i - 1].srv;
++        draw(g.bloom[i].rtv, g.bloom[i].w, g.bloom[i].h, down, &k, b, 1, g.opaque);
++    }
++    /* Back up, each level added into the one above it. Level 0 ends as the
++     * sum of every level's blur: the apply pass scales it by the strength
++     * over the number of levels. */
++    k.bloom[2] = (float)s.bloom_strength;
++    for (i = n - 1; i > 0; i--) {
++        set_size(k.out, g.bloom[i - 1].w, g.bloom[i - 1].h);
++        set_size(k.src, g.bloom[i].w, g.bloom[i].h);
++        b[0].view = g.bloom[i].srv;
++        draw(g.bloom[i - 1].rtv, g.bloom[i - 1].w, g.bloom[i - 1].h, up, &k, b, 1, g.add);
++    }
++    return 1;
++}
++
++static void scene_once(RhiImage *target, RhiView *target_rtv, RhiView *depth,
++                       const RhiImageDesc *dd);
++
++void d3d8_post_scene(RhiImage *target, RhiView *target_rtv, RhiView *depth,
++                     RhiImage *depth_image)
++{
++    RhiImageDesc dd;
++    int i;
++
++    if (!d3d8_post_scene_wanted() || !target || !target_rtv || !create())
++        return;
++    memset(&dd, 0, sizeof dd);
++    if (depth && depth_image)
++        rhi_image_get_desc(depth_image, &dd);
++    for (i = 0; i < s.repeat; i++)
++        scene_once(target, target_rtv, depth, &dd);
++    g.ncams = 0;
++}
++
++static void scene_once(RhiImage *target, RhiView *target_rtv, RhiView *depth,
++                       const RhiImageDesc *dd)
++{
++    RhiOutputState saved;
++    RhiImageDesc d;
++    PostConstants k;
++    Camera cam;
++    Bind b[6];
++    unsigned flags = 0;
++    int nb = 0, have_cam;
++    RhiShader *ps;
++
++    rhi_image_get_desc(target, &d);
++    if (d.type != RHI_IMAGE_2D || d.mip_levels > 1 || (d.samples && d.samples > 1) || d.cube) {
++        if (!g.said_format++)
++            fprintf(stderr, "[POST] the scene texture is not a plain one-level 2D image "
++                    "(%u levels, %u samples); not processed\n", d.mip_levels, d.samples);
++        return;
++    }
++    if (!target_get(&g.copy, d.width, d.height, d.format, 0))
++        return;
++
++    /* The depth is read pixel for pixel against the scene: a depth of
++     * another size (a title that draws its scene smaller than the screen)
++     * would put the occlusion in the wrong place, so AO is left out. */
++    if (s.ao && depth && (dd->width != d.width || dd->height != d.height)) {
++        if (!g.said_depth_size++)
++            fprintf(stderr, "[POST] the depth is %ux%u and the scene %ux%u; no AO\n",
++                    dd->width, dd->height, d.width, d.height);
++        depth = NULL;
++    }
++    have_cam = camera_pick(&cam);
++    if (s.ao && !have_cam && !g.said_no_camera++)
++        fprintf(stderr, "[POST] no perspective camera seen in the scene's draws; "
++                "AO is skipped while there is none\n");
++
++    rhi_output_save(&saved);
++    if (rhi_image_copy(g.copy.img, target) != 0) {
++        rhi_output_restore(&saved);
++        return;
++    }
++    if (s.ao && have_cam && run_ao(depth, d.width, d.height, &cam))
++        flags |= F_AO;
++    if (s.bloom && run_bloom(d.width, d.height))
++        flags |= F_BLOOM;
++    if (!s.grade_all && lut_ready())
++        flags |= F_LUT;
++    if (!s.grade_all && grade_on())
++        flags |= F_GRADE;
++    if (s.sharpen > 0.0)
++        flags |= F_CAS;
++    if ((s.debug == 1 || s.debug == 3) && (flags & F_AO))
++        flags |= F_DEBUG_AO;
++    if (s.debug == 2 && (flags & F_BLOOM))
++        flags |= F_DEBUG_BLOOM;
++
++    if (flags && (ps = apply_shader(flags)) != NULL) {
++        fill_common(&k, have_cam ? &cam : NULL, have_cam ? camera_radius(&cam) : 0.0,
++                    (d.height + 1) / 2);
++        set_size(k.out, d.width, d.height);
++        set_size(k.src, (d.width + 1) / 2, (d.height + 1) / 2);     /* the half-res inputs */
++        if (flags & F_BLOOM)
++            k.bloom[2] = (float)(s.bloom_strength / (double)g.bloom_levels);
++        b[nb].slot = 9; b[nb++].view = g.copy.srv;
++        if (flags & F_AO) {
++            b[nb].slot = 8; b[nb++].view = g.ao2.srv;
++            b[nb].slot = 0; b[nb++].view = g.lz.srv;
++            b[nb].slot = 1; b[nb++].view = depth;
++        }
++        if (flags & F_BLOOM) {
++            b[nb].slot = 2; b[nb++].view = g.bloom[0].srv;
++        }
++        if (flags & F_LUT) {
++            b[nb].slot = 10; b[nb++].view = g.lut_srv;
++        }
++        draw(target_rtv, d.width, d.height, ps, &k, b, nb, g.opaque);
++    }
++    rhi_output_restore(&saved);
++}
++
++RhiView *d3d8_post_present(RhiImage *scene_img, RhiView *scene_srv)
++{
++    RhiOutputState saved;
++    RhiImageDesc d;
++    PostConstants k;
++    Bind b[2];
++    unsigned flags = 0;
++    int nb = 0;
++    RhiShader *ps;
++
++    read_settings();
++    if (!s.grade_all || g.failed || !scene_img || !scene_srv)
++        return scene_srv;
++    if (lut_ready())
++        flags |= F_LUT;
++    if (grade_on())
++        flags |= F_GRADE;
++    if (!flags || !create() || !(ps = apply_shader(flags)))
++        return scene_srv;
++    rhi_image_get_desc(scene_img, &d);
++    if (!target_get(&g.graded, d.width, d.height, d.format, 1))
++        return scene_srv;
++
++    rhi_output_save(&saved);
++    fill_common(&k, NULL, 0.0, 1);
++    set_size(k.out, d.width, d.height);
++    set_size(k.src, d.width, d.height);
++    b[nb].slot = 9; b[nb++].view = scene_srv;
++    if (flags & F_LUT) {
++        b[nb].slot = 10; b[nb++].view = g.lut_srv;
++    }
++    draw(g.graded.rtv, d.width, d.height, ps, &k, b, nb, g.opaque);
++    rhi_output_restore(&saved);
++    return g.graded.srv;
++}
++
++void d3d8_post_shutdown(void)
++{
++    int i;
++
++    rhi_shader_destroy(g.vs);
++    for (i = 0; i < P_COUNT; i++)
++        rhi_shader_destroy(g.ps[i]);
++    for (i = 0; i < F_VARIANTS; i++)
++        rhi_shader_destroy(g.apply[i]);
++    for (i = 0; i < CB_RING; i++)
++        rhi_buffer_destroy(g.cb[i]);
++    rhi_blend_state_destroy(g.opaque);
++    rhi_blend_state_destroy(g.add);
++    rhi_depth_state_destroy(g.nodepth);
++    rhi_raster_state_destroy(g.raster);
++    rhi_sampler_destroy(g.linear);
++    target_free(&g.copy);
++    target_free(&g.lz);
++    target_free(&g.ao);
++    target_free(&g.ao2);
++    target_free(&g.graded);
++    for (i = 0; i < BLOOM_LEVELS; i++)
++        target_free(&g.bloom[i]);
++    if (g.lut_srv) rhi_view_destroy(g.lut_srv);
++    if (g.lut_img) rhi_image_destroy(g.lut_img);
++    memset(&g, 0, sizeof g);            /* settings in s are kept */
++}
+diff --git a/src/d3d/d3d8_post.h b/src/d3d/d3d8_post.h
+new file mode 100644
+--- /dev/null
++++ b/src/d3d/d3d8_post.h
+@@ -0,0 +1,72 @@
++/* d3d8_post: post-processing of the finished 3D scene, before the title's
++ * 2D goes over it -- ambient occlusion from the depth buffer, a mild bloom,
++ * a colour grade (a .cube 3D LUT, saturation, contrast, gamma) and contrast-
++ * adaptive sharpening. Each is a setting of its own and costs nothing when
++ * off; with all of them off nothing here allocates or draws.
++ *
++ * Where it runs. A title that draws its scene into a texture of its own and
++ * composites it onto the back buffer (The Cat in the Hat: a 640x480 render
++ * target at the scene's scale, with the device's depth) is processed at the
++ * moment it leaves that texture for the back buffer (dev_SetRenderTarget
++ * with NULL): every 3D draw is in it, the depth beside it is still the
++ * scene's, and nothing 2D has been drawn yet. d3d8_post_scene is that call.
++ * Frame interpolation replays SetRenderTarget, so in-between frames get it
++ * too. (The Cat's front end and levels.)
++ *
++ * A title that draws its 3D straight into the back buffer (the Cat's hub
++ * does, between shadow-map passes) is processed in place at its first 2D
++ * draw onto the back buffer after the 3D -- the first screen-space draw or
++ * fixed-function draw through an orthographic projection -- or at present
++ * if no 2D follows. 3D drawn after that point (a character portrait beside
++ * a dialogue box) is left as it is. d3d8_device.c decides which.
++ *
++ * The grade can instead cover everything the title shows (post_grade_scope =
++ * all: movies, menus, the HUD), at present: d3d8_post_present returns a
++ * graded copy of the finished frame for the resolve to read, leaving the
++ * frame itself as it was, so presenting it again grades it once, not twice.
++ */
++#ifndef D3D8_POST_H
++#define D3D8_POST_H
++
++#include "rhi.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* From a 3D draw into the scene: the world-view-projection the bound program
++ * transforms through (its four registers as uploaded, row k = c[reg + k]),
++ * and the viewport's depth mapping, c[-38].z and c[-37].z (host c[58].z and
++ * c[59].z: (MaxZ - MinZ) * zs and MinZ * zs) with zs the depth buffer's Z
++ * scale. Cheap; only the first few a frame are looked at. The camera the
++ * AO needs (near, far, focal lengths) is recovered from these. */
++void d3d8_post_note_camera(const float wvp[16], float c58z, float c59z, float zscale);
++
++/* Nonzero when any effect that runs on the scene is on. */
++int  d3d8_post_scene_wanted(void);
++
++/* The scene in `target` (the title's render-target texture, one level,
++ * scene-sized, bound through `target_rtv`) is finished; `depth` is the
++ * device depth it was drawn with, as a sampled view
++ * (d3d8_GetDepthSampledView), and `depth_image` its image: AO is skipped
++ * when that is not the scene's size. Processes it in place. Leaves the render
++ * target and viewport as it found them; leaves t0-t3 changed -- the caller
++ * (dev_SetRenderTarget) rebinds the stage textures straight after. */
++void d3d8_post_scene(RhiImage *target, RhiView *target_rtv, RhiView *depth,
++                     RhiImage *depth_image);
++
++/* At present, before the resolve. Returns the view the resolve should read:
++ * a graded copy of `scene` when post_grade_scope = all, else `scene`
++ * itself. Touches t9 and t10 only. */
++RhiView *d3d8_post_present(RhiImage *scene_img, RhiView *scene_srv);
++
++/* A frame has been presented: forget its camera. */
++void d3d8_post_frame_done(void);
++
++void d3d8_post_shutdown(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* D3D8_POST_H */
+diff --git a/src/d3d/d3d8_post.hlsl b/src/d3d/d3d8_post.hlsl
+new file mode 100644
+--- /dev/null
++++ b/src/d3d/d3d8_post.hlsl
+@@ -0,0 +1,507 @@
++/* d3d8_post.hlsl: the post-processing chain's shaders, one source, one pass
++ * per compile. d3d8_post.c embeds this file as a C string
++ * (gen_hlsl_header.py, kept with the Cat port's tools/post, makes
++ * d3d8_post_hlsl.h from it) and compiles it once per pass with one of
++ * the PASS_* macros set to 1, plus the USE_* macros for the apply pass.
++ *
++ * Dialect: what d3d8_display.c and d3d8_depthcopy.c already use -- targets
++ * vs_4_0 / ps_4_0 (FXC on D3D11, DXC -HV 2018 to SPIR-V on Vulkan), one
++ * cbuffer at b7 in the pixel stage only, textures and samplers in the slots
++ * rhi_vulkan.c has descriptors for (t0-t3, t8-t10; s8), Load or SampleLevel
++ * only (no gradients, so every loop is legal), no sign() (it returns int).
++ *
++ * Every resource is declared only by the passes that read it, so no pass
++ * declares a slot it leaves unbound.
++ *
++ * Slots, by pass:
++ *   PASS_LINEARIZE  t9 device depth (full)                -> R32_FLOAT half
++ *   PASS_GTAO       t9 linear depth (half)                -> R8_UNORM half
++ *   PASS_AO_BLUR    t9 raw AO, t10 linear depth (half)    -> R8_UNORM half
++ *   PASS_BLOOM_PRE  t9 scene copy (full), s8              -> bloom level 0 (half)
++ *   PASS_BLOOM_DOWN t9 bloom level k, s8                  -> level k+1
++ *   PASS_BLOOM_UP   t9 bloom level k+1, s8                -> level k, additive
++ *   PASS_APPLY      t9 scene copy, t10 LUT (3D), t8 AO, t0 linear depth
++ *                   (half), t1 device depth (full), t2 bloom level 0, s8
++ *                   -> the title's scene texture (or, for the grade at
++ *                   present, the graded copy)
++ */
++
++cbuffer Post : register(b7)
++{
++    float4 k_out;    /* xy: 1 / target size, zw: target size (pixels) */
++    float4 k_src;    /* xy: 1 / main input size, zw: main input size */
++    float4 k_lin;    /* x: a, y: b -- view z = b / (d - a); z: z for the sky */
++    float4 k_proj;   /* x: 1/P00, y: 1/P11, z: Pxz, w: Pyz */
++    float4 k_ao;     /* x: radius (view units), y: strength, z: max radius (half-res px),
++                      * w: falloff, a fraction of the radius */
++    float4 k_bloom;  /* x: threshold, y: knee, z: strength, w: upsample radius (texels) */
++    float4 k_grade;  /* x: saturation, y: contrast, z: 1 / gamma, w: LUT strength */
++    float4 k_misc;   /* x: CAS sharpness 0..1, y: LUT size N, z: CAS tap distance (px), w: unused */
++    float4 k_dom0;   /* xyz: the LUT's DOMAIN_MIN */
++    float4 k_dom1;   /* xyz: 1 / (DOMAIN_MAX - DOMAIN_MIN) */
++};
++
++struct VSOut { float4 pos : SV_Position; };
++
++/* One oversized triangle, as the resolve draws it. */
++VSOut vs_main(uint id : SV_VertexID)
++{
++    float2 c = float2((id << 1) & 2, id & 2);
++    VSOut o;
++    o.pos = float4(c * float2(2, -2) + float2(-1, 1), 0, 1);
++    return o;
++}
++
++#define PI       3.14159265
++#define HALF_PI  1.57079633
++
++/* View-space position of a point at uv (0..1, y down) and view z. Left-
++ * handed, z forward, y up: ndc.x = P00 x/z + Pxz, ndc.y = P11 y/z + Pyz. */
++float3 view_pos(float2 uv, float z)
++{
++    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
++    return float3((ndc.x - k_proj.z) * z * k_proj.x, (ndc.y - k_proj.w) * z * k_proj.y, z);
++}
++
++float to_view_z(float d)
++{
++    /* d = a + b / z: with the far plane past the near one, a > 1 and
++     * b < 0, so d - a is negative and z positive for every d in [0, 1).
++     * The cleared depth (1), anything behind the camera and anything past
++     * the far plane read as the sky. */
++    float z = k_lin.y / (d - k_lin.x);
++    return (d >= 0.999999 || !(z > 0.0)) ? k_lin.z : min(z, k_lin.z);
++}
++
++/* ------------------------------------------------------------ linearize */
++#if PASS_LINEARIZE
++Texture2D<float> t_depth : register(t9);
++
++/* Half resolution, the nearest of the 2x2 it covers: the near surface
++ * wins at a silhouette, so the far side never borrows the near side's
++ * occlusion -- the main source of AO halos. */
++float ps_main(VSOut i) : SV_Target
++{
++    int2 p = int2(i.pos.xy) * 2;
++    int2 hi = int2(k_src.zw) - 1;
++    float d0 = t_depth.Load(int3(min(p, hi), 0));
++    float d1 = t_depth.Load(int3(min(p + int2(1, 0), hi), 0));
++    float d2 = t_depth.Load(int3(min(p + int2(0, 1), hi), 0));
++    float d3 = t_depth.Load(int3(min(p + int2(1, 1), hi), 0));
++    return to_view_z(min(min(d0, d1), min(d2, d3)));
++}
++#endif
++
++/* ----------------------------------------------------------------- GTAO */
++#if PASS_GTAO
++#ifndef SLICES
++#define SLICES 2
++#endif
++#ifndef STEPS
++#define STEPS 6
++#endif
++Texture2D<float> t_lz : register(t9);
++
++float lz(int2 p)
++{
++    return t_lz.Load(int3(clamp(p, int2(0, 0), int2(k_src.zw) - 1), 0));
++}
++
++float3 vp_at(int2 p, float z)
++{
++    return view_pos((float2(p) + 0.5) * k_src.xy, z);
++}
++
++/* A 4x4 ordered (Bayer) pattern: each 4x4 block holds all sixteen values,
++ * so the 4x4 blur after this pass removes the pattern exactly and the
++ * result does not change from frame to frame -- no temporal filter. */
++float bayer(int2 p)
++{
++    static const float b[16] = {
++         0.0,  8.0,  2.0, 10.0,
++        12.0,  4.0, 14.0,  6.0,
++         3.0, 11.0,  1.0,  9.0,
++        15.0,  7.0, 13.0,  5.0 };
++    int2 q = p & 3;
++    return (b[q.y * 4 + q.x] + 0.5) / 16.0;
++}
++
++float ps_main(VSOut i) : SV_Target
++{
++    int2 p = int2(i.pos.xy);
++    float zc = lz(p);
++    float3 P, N, V, dx, dy;
++    float zl, zr, zu, zd, r_px, falloff_mul, falloff_add, noise_a, noise_b, vis;
++    int s, j;
++
++    if (zc >= k_lin.z * 0.999)
++        return 1.0;                                /* the sky */
++    P = vp_at(p, zc);
++
++    /* The normal from depth, each axis from the side whose depth is
++     * closer to this pixel's, so an edge does not bend it. */
++    zl = lz(p + int2(-1, 0));
++    zr = lz(p + int2(1, 0));
++    zu = lz(p + int2(0, -1));
++    zd = lz(p + int2(0, 1));
++    dx = (abs(zl - zc) < abs(zr - zc)) ? P - vp_at(p + int2(-1, 0), zl)
++                                       : vp_at(p + int2(1, 0), zr) - P;
++    dy = (abs(zu - zc) < abs(zd - zc)) ? P - vp_at(p + int2(0, -1), zu)
++                                       : vp_at(p + int2(0, 1), zd) - P;
++    N = normalize(cross(dx, dy));
++    V = normalize(-P);
++    if (dot(N, V) < 0.0)
++        N = -N;
++
++    /* The radius on screen, in half-resolution pixels. */
++    r_px = k_ao.x * 0.5 * k_src.w / (zc * k_proj.y);
++    r_px = min(r_px, k_ao.z);
++    if (r_px < 1.0)
++        return 1.0;
++
++    /* Distance falloff: full weight to (1 - falloff) of the radius, none at
++     * the radius. A sample farther than that -- a foreground object in
++     * front of a distant wall -- leaves the horizon where it was: no halo. */
++    falloff_mul = -1.0 / max(k_ao.w * k_ao.x, 1e-6);
++    falloff_add = (k_ao.x * (1.0 - k_ao.w)) / max(k_ao.w * k_ao.x, 1e-6) + 1.0;
++
++    noise_a = bayer(p);
++    noise_b = bayer(p.yx + int2(1, 2));
++    vis = 0.0;
++
++    [unroll] for (s = 0; s < SLICES; s++) {
++        float phi = (float(s) + noise_a) * (PI / float(SLICES));
++        float2 dir = float2(cos(phi), sin(phi));             /* screen, y down */
++        float3 dir3 = float3(dir.x, -dir.y, 0.0);            /* view, y up */
++        float3 ortho = dir3 - dot(dir3, V) * V;
++        float3 axis = normalize(cross(ortho, V));
++        float3 pn = N - axis * dot(N, axis);
++        float pn_len = max(length(pn), 1e-6);
++        float sgn = (dot(ortho, pn) >= 0.0) ? 1.0 : -1.0;
++        float cos_n = saturate(dot(pn, V) / pn_len);
++        float n = sgn * acos(cos_n);
++        float low0 = cos(n + HALF_PI);                       /* the + side */
++        float low1 = cos(n - HALF_PI);                       /* the - side */
++        float hc0 = low0, hc1 = low1;
++        float h0, h1, sin_n;
++
++        [unroll] for (j = 0; j < STEPS; j++) {
++            float t = (float(j) + noise_b) / float(STEPS);
++            float2 off = dir * max(t * t * r_px, 1.0 + float(j));
++            int2 q0 = int2(floor(float2(p) + 0.5 + off));
++            int2 q1 = int2(floor(float2(p) + 0.5 - off));
++            float3 d0 = vp_at(q0, lz(q0)) - P;
++            float3 d1 = vp_at(q1, lz(q1)) - P;
++            float l0 = max(length(d0), 1e-6);
++            float l1 = max(length(d1), 1e-6);
++            float w0 = saturate(l0 * falloff_mul + falloff_add);
++            float w1 = saturate(l1 * falloff_mul + falloff_add);
++            hc0 = max(hc0, lerp(low0, dot(d0 / l0, V), w0));
++            hc1 = max(hc1, lerp(low1, dot(d1 / l1, V), w1));
++        }
++
++        /* The two horizons as angles from V, clamped to the hemisphere
++         * around the normal, and the cosine-weighted arc between them
++         * (Jimenez et al. 2016, eq. 10). */
++        h1 = acos(clamp(hc0, -1.0, 1.0));
++        h0 = -acos(clamp(hc1, -1.0, 1.0));
++        h0 = n + max(h0 - n, -HALF_PI);
++        h1 = n + min(h1 - n, HALF_PI);
++        sin_n = sin(n);
++        vis += pn_len * ((cos_n + 2.0 * h0 * sin_n - cos(2.0 * h0 - n)) * 0.25 +
++                         (cos_n + 2.0 * h1 * sin_n - cos(2.0 * h1 - n)) * 0.25);
++    }
++    return saturate(vis / float(SLICES));
++}
++#endif
++
++/* -------------------------------------------------------------- AO blur */
++#if PASS_AO_BLUR
++Texture2D<float> t_ao : register(t9);
++Texture2D<float> t_lz : register(t10);
++
++/* 4x4, the noise's period, depth-aware: a neighbour much nearer or farther
++ * than this pixel is another surface and is left out. The window is
++ * -2..+1, so the result is centred on the pixel's corner, not its centre:
++ * the upsample in the apply pass reads it that way. */
++float ps_main(VSOut i) : SV_Target
++{
++    int2 p = int2(i.pos.xy);
++    int2 hi = int2(k_src.zw) - 1;
++    float zc = t_lz.Load(int3(p, 0));
++    float tol = zc * 0.06 + 1e-4;
++    float sum = 0.0, wsum = 0.0;
++    int x, y;
++
++    [unroll] for (y = -2; y <= 1; y++)
++        [unroll] for (x = -2; x <= 1; x++) {
++            int3 q = int3(clamp(p + int2(x, y), int2(0, 0), hi), 0);
++            float w = saturate(1.0 - abs(t_lz.Load(q) - zc) / tol);
++            sum += t_ao.Load(q) * w;
++            wsum += w;
++        }
++    return sum / max(wsum, 1e-4);   /* the centre always counts: wsum >= 1 */
++}
++#endif
++
++/* ---------------------------------------------------------------- bloom */
++#if PASS_BLOOM_PRE || PASS_BLOOM_DOWN || PASS_BLOOM_UP
++Texture2D<float4> t_src : register(t9);
++SamplerState s_lin : register(s8);
++
++float3 tap(float2 uv) { return t_src.SampleLevel(s_lin, uv, 0).rgb; }
++float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
++#endif
++
++#if PASS_BLOOM_PRE
++/* Full resolution to half: four bilinear taps over the 4x4 the output
++ * pixel covers, each weighted 1 / (1 + luma) (Karis) so one bright pixel
++ * does not flicker as a blob, then a soft-knee threshold. In linear light:
++ * the scene is stored display-encoded, about gamma 2.2. */
++float4 ps_main(VSOut i) : SV_Target
++{
++    float2 uv = i.pos.xy * k_out.xy;
++    float2 t = k_src.xy;
++    float3 a = pow(max(tap(uv + t * float2(-1, -1)), 0.0), 2.2);
++    float3 b = pow(max(tap(uv + t * float2( 1, -1)), 0.0), 2.2);
++    float3 c = pow(max(tap(uv + t * float2(-1,  1)), 0.0), 2.2);
++    float3 d = pow(max(tap(uv + t * float2( 1,  1)), 0.0), 2.2);
++    float wa = 1.0 / (1.0 + luma(a)), wb = 1.0 / (1.0 + luma(b));
++    float wc = 1.0 / (1.0 + luma(c)), wd = 1.0 / (1.0 + luma(d));
++    float3 col = (a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd);
++    /* Brightness as luminance, not the largest channel: a saturated candy
++     * red or green is bright in one channel only and should not glow as
++     * white does. */
++    float br = luma(col);
++    float knee = max(k_bloom.y, 1e-4);
++    float soft = clamp(br - k_bloom.x + knee, 0.0, 2.0 * knee);
++    float contrib;
++
++    soft = soft * soft / (4.0 * knee + 1e-5);
++    contrib = max(soft, br - k_bloom.x) / max(br, 1e-5);
++    return float4(col * contrib, 1.0);
++}
++#endif
++
++#if PASS_BLOOM_DOWN
++/* 13 taps, the Call of Duty: Advanced Warfare downsample: four 2x2 boxes
++ * at the corners and one in the middle, which does not alias as a 2x2 box
++ * chain does. */
++float4 ps_main(VSOut i) : SV_Target
++{
++    float2 uv = i.pos.xy * k_out.xy;
++    float2 t = k_src.xy;
++    float3 A = tap(uv + t * float2(-2, -2)), B = tap(uv + t * float2(0, -2));
++    float3 C = tap(uv + t * float2( 2, -2)), D = tap(uv + t * float2(-1, -1));
++    float3 E = tap(uv + t * float2( 1, -1)), F = tap(uv + t * float2(-2,  0));
++    float3 G = tap(uv),                      H = tap(uv + t * float2( 2,  0));
++    float3 I = tap(uv + t * float2(-1,  1)), J = tap(uv + t * float2( 1,  1));
++    float3 K = tap(uv + t * float2(-2,  2)), L = tap(uv + t * float2( 0,  2));
++    float3 M = tap(uv + t * float2( 2,  2));
++    float3 r = (D + E + I + J) * (0.5 / 4.0)
++             + (A + B + G + F) * (0.125 / 4.0) + (B + C + H + G) * (0.125 / 4.0)
++             + (F + G + L + K) * (0.125 / 4.0) + (G + H + M + L) * (0.125 / 4.0);
++    return float4(r, 1.0);
++}
++#endif
++
++#if PASS_BLOOM_UP
++/* A 3x3 tent over the smaller level, added (blend ONE, ONE) to the level
++ * above. */
++float4 ps_main(VSOut i) : SV_Target
++{
++    float2 uv = i.pos.xy * k_out.xy;
++    float2 t = k_src.xy * k_bloom.w;
++    float3 r = tap(uv + t * float2(-1, -1)) + tap(uv + t * float2(0, -1)) * 2.0
++             + tap(uv + t * float2( 1, -1)) + tap(uv + t * float2(-1, 0)) * 2.0
++             + tap(uv) * 4.0                + tap(uv + t * float2( 1, 0)) * 2.0
++             + tap(uv + t * float2(-1,  1)) + tap(uv + t * float2(0,  1)) * 2.0
++             + tap(uv + t * float2( 1,  1));
++    return float4(r * (1.0 / 16.0), 1.0);
++}
++#endif
++
++/* ---------------------------------------------------------------- apply */
++#if PASS_APPLY
++#ifndef USE_AO
++#define USE_AO 0
++#endif
++#ifndef USE_BLOOM
++#define USE_BLOOM 0
++#endif
++#ifndef USE_LUT
++#define USE_LUT 0
++#endif
++#ifndef USE_GRADE
++#define USE_GRADE 0
++#endif
++#ifndef USE_CAS
++#define USE_CAS 0
++#endif
++#ifndef USE_DEBUG
++#define USE_DEBUG 0
++#endif
++
++Texture2D<float4> t_scene : register(t9);
++#if USE_AO
++Texture2D<float> t_ao : register(t8);          /* blurred, half resolution */
++Texture2D<float> t_lz : register(t0);          /* linear depth, half resolution */
++Texture2D<float> t_depth : register(t1);       /* device depth, full resolution */
++#endif
++#if USE_BLOOM
++Texture2D<float4> t_bloom : register(t2);
++#endif
++#if USE_LUT
++Texture3D<float4> t_lut : register(t10);
++#endif
++#if USE_BLOOM || USE_LUT
++SamplerState s_lin : register(s8);
++#endif
++
++float3 scene_at(int2 p)
++{
++    return t_scene.Load(int3(clamp(p, int2(0, 0), int2(k_out.zw) - 1), 0)).rgb;
++}
++
++#if USE_CAS
++/* AMD FidelityFX CAS, the sharpen-only form (no scaling): a cross of four
++ * neighbours with a negative weight set per pixel from the local contrast
++ * of the 3x3 around it, so edges that are already hard are left alone and
++ * nothing rings. Before the AO and bloom, so their residual noise is not
++ * sharpened. The neighbours are k_misc.z pixels away (1 normally;
++ * RECOMP_POST_SHARPEN_RADIUS, for testing, spreads them to the scale of the
++ * title's 4-tap soften in the composite at a higher resolution). */
++float3 cas(int2 p, float3 e)
++{
++    int r = max(int(k_misc.z), 1);
++    float3 a = scene_at(p + int2(-r, -r)), b = scene_at(p + int2(0, -r));
++    float3 c = scene_at(p + int2( r, -r)), d = scene_at(p + int2(-r, 0));
++    float3 f = scene_at(p + int2( r,  0)), g = scene_at(p + int2(-r, r));
++    float3 h = scene_at(p + int2( 0,  r)), k = scene_at(p + int2( r, r));
++    float3 mn = min(min(min(d, e), min(f, b)), h);
++    float3 mx = max(max(max(d, e), max(f, b)), h);
++    float3 amp, w;
++    float peak;
++
++    mn += min(mn, min(min(a, c), min(g, k)));
++    mx += max(mx, max(max(a, c), max(g, k)));
++    amp = saturate(min(mn, 2.0 - mx) / max(mx, 1e-5));
++    amp = sqrt(amp);
++    peak = -1.0 / lerp(8.0, 5.0, saturate(k_misc.x));
++    w = amp * peak;
++    return saturate((b * w + d * w + f * w + h * w + e) / (1.0 + 4.0 * w));
++}
++#endif
++
++#if USE_AO
++/* The half-resolution AO up to this pixel: the four nearest values, each
++ * weighted by bilinear distance and by how close its depth is to this
++ * pixel's own, so occlusion does not bleed across a silhouette. */
++float ao_at(int2 f)
++{
++    float zf = to_view_z(t_depth.Load(int3(f, 0)));
++    float2 x = (float2(f) + 0.5) * 0.5;              /* see the blur: corner-centred */
++    int2 i0 = int2(floor(x));
++    float2 fr = x - float2(i0);
++    int2 hi = int2(k_src.zw) - 1;
++    float tol = zf * 0.06 + 1e-4;
++    float sum = 0.0, wsum = 0.0;
++    int k;
++
++    if (zf >= k_lin.z * 0.999)
++        return 1.0;
++    [unroll] for (k = 0; k < 4; k++) {
++        int2 o = int2(k & 1, k >> 1);
++        int3 q = int3(clamp(i0 + o, int2(0, 0), hi), 0);
++        float wb = ((o.x != 0) ? fr.x : 1.0 - fr.x) * ((o.y != 0) ? fr.y : 1.0 - fr.y);
++        float wd = saturate(1.0 - abs(t_lz.Load(q) - zf) / tol);
++        float w = wb * wd + 1e-5;
++        sum += t_ao.Load(q) * w;
++        wsum += w;
++    }
++    return sum / wsum;
++}
++
++/* GTAO's multi-bounce fit (Jimenez et al. 2016): light the occluded
++ * surfaces would have bounced, from their colour, so bright surfaces do
++ * not go grey. */
++float3 multibounce(float x, float3 alb)
++{
++    float3 a = 2.0404 * alb - 0.3324;
++    float3 b = -4.7951 * alb + 0.6417;
++    float3 c = 2.7552 * alb + 0.6903;
++    return max(x.xxx, ((x * a + b) * x + c) * x);
++}
++#endif
++
++float4 ps_main(VSOut i) : SV_Target
++{
++    int2 f = int2(i.pos.xy);
++    float4 src = t_scene.Load(int3(f, 0));
++    float3 c = src.rgb;
++
++#if USE_DEBUG == 1 && USE_AO
++    /* RECOMP_POST_DEBUG=ao: the occlusion alone, before its strength. */
++    return float4(ao_at(f).xxx, src.a);
++#endif
++#if USE_DEBUG == 3 && USE_AO
++    /* RECOMP_POST_DEBUG=depth: the view distance, near black to far white
++     * on a log scale; where the depth reads as the sky, red with the raw
++     * depth in green (1 for the cleared depth) and its low bits in blue. */
++    {
++        float d = t_depth.Load(int3(f, 0));
++        float z = to_view_z(d);
++        float near = k_lin.y / (0.0 - k_lin.x);
++        if (z >= k_lin.z * 0.999)
++            return float4(1, d, frac(d * 4096.0), src.a);
++        return float4(saturate(log(max(z, 1e-3) / near) / log(k_lin.z * 0.25 / near)).xxx, src.a);
++    }
++#endif
++#if USE_DEBUG == 2 && USE_BLOOM
++    /* RECOMP_POST_DEBUG=bloom: what the bloom adds, display-encoded. */
++    return float4(pow(max(t_bloom.SampleLevel(s_lin, (float2(f) + 0.5) * k_out.xy, 0).rgb
++                          * k_bloom.z, 0.0), 1.0 / 2.2), src.a);
++#endif
++
++#if USE_CAS
++    c = cas(f, c);
++#endif
++#if USE_AO || USE_BLOOM
++    {
++        float3 lin = pow(max(c, 0.0), 2.2);
++#if USE_AO
++        float ao = lerp(1.0, ao_at(f), k_ao.y);
++        lin *= multibounce(ao, saturate(lin));
++#endif
++#if USE_BLOOM
++        /* Added as a screen, a + b - a*b: the same as adding where the
++         * scene is dark, but it never takes a channel past 1, so a bright
++         * colour is not clipped toward white. */
++        {
++            float3 bl = saturate(t_bloom.SampleLevel(s_lin, (float2(f) + 0.5) * k_out.xy, 0).rgb
++                                 * k_bloom.z);
++            lin = lin + bl - saturate(lin) * bl;
++        }
++#endif
++        c = pow(max(lin, 0.0), 1.0 / 2.2);
++    }
++#endif
++#if USE_LUT
++    {
++        float n = k_misc.y;
++        float3 u = saturate((saturate(c) - k_dom0.xyz) * k_dom1.xyz);
++        float3 g = t_lut.SampleLevel(s_lin, u * ((n - 1.0) / n) + 0.5 / n, 0).rgb;
++        c = lerp(saturate(c), g, k_grade.w);
++    }
++#endif
++#if USE_GRADE
++    {
++        float l = dot(c, float3(0.2126, 0.7152, 0.0722));
++        c = lerp(l.xxx, c, k_grade.x);
++        c = (c - 0.5) * k_grade.y + 0.5;
++        c = pow(saturate(c), k_grade.z);
++    }
++#endif
++    return float4(saturate(c), src.a);
++}
++#endif
+diff --git a/src/d3d/d3d8_post_hlsl.h b/src/d3d/d3d8_post_hlsl.h
+new file mode 100644
+--- /dev/null
++++ b/src/d3d/d3d8_post_hlsl.h
+@@ -0,0 +1,510 @@
++/* Generated from d3d8_post.hlsl by tools/post/gen_hlsl_header.py in the
++ * Cat in the Hat port; edit the .hlsl, not this. */
++static const char kPostSource[] =
++    "/* d3d8_post.hlsl: the post-processing chain's shaders, one source, one pass\n"
++    " * per compile. d3d8_post.c embeds this file as a C string\n"
++    " * (gen_hlsl_header.py, kept with the Cat port's tools/post, makes\n"
++    " * d3d8_post_hlsl.h from it) and compiles it once per pass with one of\n"
++    " * the PASS_* macros set to 1, plus the USE_* macros for the apply pass.\n"
++    " *\n"
++    " * Dialect: what d3d8_display.c and d3d8_depthcopy.c already use -- targets\n"
++    " * vs_4_0 / ps_4_0 (FXC on D3D11, DXC -HV 2018 to SPIR-V on Vulkan), one\n"
++    " * cbuffer at b7 in the pixel stage only, textures and samplers in the slots\n"
++    " * rhi_vulkan.c has descriptors for (t0-t3, t8-t10; s8), Load or SampleLevel\n"
++    " * only (no gradients, so every loop is legal), no sign() (it returns int).\n"
++    " *\n"
++    " * Every resource is declared only by the passes that read it, so no pass\n"
++    " * declares a slot it leaves unbound.\n"
++    " *\n"
++    " * Slots, by pass:\n"
++    " *   PASS_LINEARIZE  t9 device depth (full)                -> R32_FLOAT half\n"
++    " *   PASS_GTAO       t9 linear depth (half)                -> R8_UNORM half\n"
++    " *   PASS_AO_BLUR    t9 raw AO, t10 linear depth (half)    -> R8_UNORM half\n"
++    " *   PASS_BLOOM_PRE  t9 scene copy (full), s8              -> bloom level 0 (half)\n"
++    " *   PASS_BLOOM_DOWN t9 bloom level k, s8                  -> level k+1\n"
++    " *   PASS_BLOOM_UP   t9 bloom level k+1, s8                -> level k, additive\n"
++    " *   PASS_APPLY      t9 scene copy, t10 LUT (3D), t8 AO, t0 linear depth\n"
++    " *                   (half), t1 device depth (full), t2 bloom level 0, s8\n"
++    " *                   -> the title's scene texture (or, for the grade at\n"
++    " *                   present, the graded copy)\n"
++    " */\n"
++    "\n"
++    "cbuffer Post : register(b7)\n"
++    "{\n"
++    "    float4 k_out;    /* xy: 1 / target size, zw: target size (pixels) */\n"
++    "    float4 k_src;    /* xy: 1 / main input size, zw: main input size */\n"
++    "    float4 k_lin;    /* x: a, y: b -- view z = b / (d - a); z: z for the sky */\n"
++    "    float4 k_proj;   /* x: 1/P00, y: 1/P11, z: Pxz, w: Pyz */\n"
++    "    float4 k_ao;     /* x: radius (view units), y: strength, z: max radius (half-res px),\n"
++    "                      * w: falloff, a fraction of the radius */\n"
++    "    float4 k_bloom;  /* x: threshold, y: knee, z: strength, w: upsample radius (texels) */\n"
++    "    float4 k_grade;  /* x: saturation, y: contrast, z: 1 / gamma, w: LUT strength */\n"
++    "    float4 k_misc;   /* x: CAS sharpness 0..1, y: LUT size N, z: CAS tap distance (px), w: unused */\n"
++    "    float4 k_dom0;   /* xyz: the LUT's DOMAIN_MIN */\n"
++    "    float4 k_dom1;   /* xyz: 1 / (DOMAIN_MAX - DOMAIN_MIN) */\n"
++    "};\n"
++    "\n"
++    "struct VSOut { float4 pos : SV_Position; };\n"
++    "\n"
++    "/* One oversized triangle, as the resolve draws it. */\n"
++    "VSOut vs_main(uint id : SV_VertexID)\n"
++    "{\n"
++    "    float2 c = float2((id << 1) & 2, id & 2);\n"
++    "    VSOut o;\n"
++    "    o.pos = float4(c * float2(2, -2) + float2(-1, 1), 0, 1);\n"
++    "    return o;\n"
++    "}\n"
++    "\n"
++    "#define PI       3.14159265\n"
++    "#define HALF_PI  1.57079633\n"
++    "\n"
++    "/* View-space position of a point at uv (0..1, y down) and view z. Left-\n"
++    " * handed, z forward, y up: ndc.x = P00 x/z + Pxz, ndc.y = P11 y/z + Pyz. */\n"
++    "float3 view_pos(float2 uv, float z)\n"
++    "{\n"
++    "    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);\n"
++    "    return float3((ndc.x - k_proj.z) * z * k_proj.x, (ndc.y - k_proj.w) * z * k_proj.y, z);\n"
++    "}\n"
++    "\n"
++    "float to_view_z(float d)\n"
++    "{\n"
++    "    /* d = a + b / z: with the far plane past the near one, a > 1 and\n"
++    "     * b < 0, so d - a is negative and z positive for every d in [0, 1).\n"
++    "     * The cleared depth (1), anything behind the camera and anything past\n"
++    "     * the far plane read as the sky. */\n"
++    "    float z = k_lin.y / (d - k_lin.x);\n"
++    "    return (d >= 0.999999 || !(z > 0.0)) ? k_lin.z : min(z, k_lin.z);\n"
++    "}\n"
++    "\n"
++    "/* ------------------------------------------------------------ linearize */\n"
++    "#if PASS_LINEARIZE\n"
++    "Texture2D<float> t_depth : register(t9);\n"
++    "\n"
++    "/* Half resolution, the nearest of the 2x2 it covers: the near surface\n"
++    " * wins at a silhouette, so the far side never borrows the near side's\n"
++    " * occlusion -- the main source of AO halos. */\n"
++    "float ps_main(VSOut i) : SV_Target\n"
++    "{\n"
++    "    int2 p = int2(i.pos.xy) * 2;\n"
++    "    int2 hi = int2(k_src.zw) - 1;\n"
++    "    float d0 = t_depth.Load(int3(min(p, hi), 0));\n"
++    "    float d1 = t_depth.Load(int3(min(p + int2(1, 0), hi), 0));\n"
++    "    float d2 = t_depth.Load(int3(min(p + int2(0, 1), hi), 0));\n"
++    "    float d3 = t_depth.Load(int3(min(p + int2(1, 1), hi), 0));\n"
++    "    return to_view_z(min(min(d0, d1), min(d2, d3)));\n"
++    "}\n"
++    "#endif\n"
++    "\n"
++    "/* ----------------------------------------------------------------- GTAO */\n"
++    "#if PASS_GTAO\n"
++    "#ifndef SLICES\n"
++    "#define SLICES 2\n"
++    "#endif\n"
++    "#ifndef STEPS\n"
++    "#define STEPS 6\n"
++    "#endif\n"
++    "Texture2D<float> t_lz : register(t9);\n"
++    "\n"
++    "float lz(int2 p)\n"
++    "{\n"
++    "    return t_lz.Load(int3(clamp(p, int2(0, 0), int2(k_src.zw) - 1), 0));\n"
++    "}\n"
++    "\n"
++    "float3 vp_at(int2 p, float z)\n"
++    "{\n"
++    "    return view_pos((float2(p) + 0.5) * k_src.xy, z);\n"
++    "}\n"
++    "\n"
++    "/* A 4x4 ordered (Bayer) pattern: each 4x4 block holds all sixteen values,\n"
++    " * so the 4x4 blur after this pass removes the pattern exactly and the\n"
++    " * result does not change from frame to frame -- no temporal filter. */\n"
++    "float bayer(int2 p)\n"
++    "{\n"
++    "    static const float b[16] = {\n"
++    "         0.0,  8.0,  2.0, 10.0,\n"
++    "        12.0,  4.0, 14.0,  6.0,\n"
++    "         3.0, 11.0,  1.0,  9.0,\n"
++    "        15.0,  7.0, 13.0,  5.0 };\n"
++    "    int2 q = p & 3;\n"
++    "    return (b[q.y * 4 + q.x] + 0.5) / 16.0;\n"
++    "}\n"
++    "\n"
++    "float ps_main(VSOut i) : SV_Target\n"
++    "{\n"
++    "    int2 p = int2(i.pos.xy);\n"
++    "    float zc = lz(p);\n"
++    "    float3 P, N, V, dx, dy;\n"
++    "    float zl, zr, zu, zd, r_px, falloff_mul, falloff_add, noise_a, noise_b, vis;\n"
++    "    int s, j;\n"
++    "\n"
++    "    if (zc >= k_lin.z * 0.999)\n"
++    "        return 1.0;                                /* the sky */\n"
++    "    P = vp_at(p, zc);\n"
++    "\n"
++    "    /* The normal from depth, each axis from the side whose depth is\n"
++    "     * closer to this pixel's, so an edge does not bend it. */\n"
++    "    zl = lz(p + int2(-1, 0));\n"
++    "    zr = lz(p + int2(1, 0));\n"
++    "    zu = lz(p + int2(0, -1));\n"
++    "    zd = lz(p + int2(0, 1));\n"
++    "    dx = (abs(zl - zc) < abs(zr - zc)) ? P - vp_at(p + int2(-1, 0), zl)\n"
++    "                                       : vp_at(p + int2(1, 0), zr) - P;\n"
++    "    dy = (abs(zu - zc) < abs(zd - zc)) ? P - vp_at(p + int2(0, -1), zu)\n"
++    "                                       : vp_at(p + int2(0, 1), zd) - P;\n"
++    "    N = normalize(cross(dx, dy));\n"
++    "    V = normalize(-P);\n"
++    "    if (dot(N, V) < 0.0)\n"
++    "        N = -N;\n"
++    "\n"
++    "    /* The radius on screen, in half-resolution pixels. */\n"
++    "    r_px = k_ao.x * 0.5 * k_src.w / (zc * k_proj.y);\n"
++    "    r_px = min(r_px, k_ao.z);\n"
++    "    if (r_px < 1.0)\n"
++    "        return 1.0;\n"
++    "\n"
++    "    /* Distance falloff: full weight to (1 - falloff) of the radius, none at\n"
++    "     * the radius. A sample farther than that -- a foreground object in\n"
++    "     * front of a distant wall -- leaves the horizon where it was: no halo. */\n"
++    "    falloff_mul = -1.0 / max(k_ao.w * k_ao.x, 1e-6);\n"
++    "    falloff_add = (k_ao.x * (1.0 - k_ao.w)) / max(k_ao.w * k_ao.x, 1e-6) + 1.0;\n"
++    "\n"
++    "    noise_a = bayer(p);\n"
++    "    noise_b = bayer(p.yx + int2(1, 2));\n"
++    "    vis = 0.0;\n"
++    "\n"
++    "    [unroll] for (s = 0; s < SLICES; s++) {\n"
++    "        float phi = (float(s) + noise_a) * (PI / float(SLICES));\n"
++    "        float2 dir = float2(cos(phi), sin(phi));             /* screen, y down */\n"
++    "        float3 dir3 = float3(dir.x, -dir.y, 0.0);            /* view, y up */\n"
++    "        float3 ortho = dir3 - dot(dir3, V) * V;\n"
++    "        float3 axis = normalize(cross(ortho, V));\n"
++    "        float3 pn = N - axis * dot(N, axis);\n"
++    "        float pn_len = max(length(pn), 1e-6);\n"
++    "        float sgn = (dot(ortho, pn) >= 0.0) ? 1.0 : -1.0;\n"
++    "        float cos_n = saturate(dot(pn, V) / pn_len);\n"
++    "        float n = sgn * acos(cos_n);\n"
++    "        float low0 = cos(n + HALF_PI);                       /* the + side */\n"
++    "        float low1 = cos(n - HALF_PI);                       /* the - side */\n"
++    "        float hc0 = low0, hc1 = low1;\n"
++    "        float h0, h1, sin_n;\n"
++    "\n"
++    "        [unroll] for (j = 0; j < STEPS; j++) {\n"
++    "            float t = (float(j) + noise_b) / float(STEPS);\n"
++    "            float2 off = dir * max(t * t * r_px, 1.0 + float(j));\n"
++    "            int2 q0 = int2(floor(float2(p) + 0.5 + off));\n"
++    "            int2 q1 = int2(floor(float2(p) + 0.5 - off));\n"
++    "            float3 d0 = vp_at(q0, lz(q0)) - P;\n"
++    "            float3 d1 = vp_at(q1, lz(q1)) - P;\n"
++    "            float l0 = max(length(d0), 1e-6);\n"
++    "            float l1 = max(length(d1), 1e-6);\n"
++    "            float w0 = saturate(l0 * falloff_mul + falloff_add);\n"
++    "            float w1 = saturate(l1 * falloff_mul + falloff_add);\n"
++    "            hc0 = max(hc0, lerp(low0, dot(d0 / l0, V), w0));\n"
++    "            hc1 = max(hc1, lerp(low1, dot(d1 / l1, V), w1));\n"
++    "        }\n"
++    "\n"
++    "        /* The two horizons as angles from V, clamped to the hemisphere\n"
++    "         * around the normal, and the cosine-weighted arc between them\n"
++    "         * (Jimenez et al. 2016, eq. 10). */\n"
++    "        h1 = acos(clamp(hc0, -1.0, 1.0));\n"
++    "        h0 = -acos(clamp(hc1, -1.0, 1.0));\n"
++    "        h0 = n + max(h0 - n, -HALF_PI);\n"
++    "        h1 = n + min(h1 - n, HALF_PI);\n"
++    "        sin_n = sin(n);\n"
++    "        vis += pn_len * ((cos_n + 2.0 * h0 * sin_n - cos(2.0 * h0 - n)) * 0.25 +\n"
++    "                         (cos_n + 2.0 * h1 * sin_n - cos(2.0 * h1 - n)) * 0.25);\n"
++    "    }\n"
++    "    return saturate(vis / float(SLICES));\n"
++    "}\n"
++    "#endif\n"
++    "\n"
++    "/* -------------------------------------------------------------- AO blur */\n"
++    "#if PASS_AO_BLUR\n"
++    "Texture2D<float> t_ao : register(t9);\n"
++    "Texture2D<float> t_lz : register(t10);\n"
++    "\n"
++    "/* 4x4, the noise's period, depth-aware: a neighbour much nearer or farther\n"
++    " * than this pixel is another surface and is left out. The window is\n"
++    " * -2..+1, so the result is centred on the pixel's corner, not its centre:\n"
++    " * the upsample in the apply pass reads it that way. */\n"
++    "float ps_main(VSOut i) : SV_Target\n"
++    "{\n"
++    "    int2 p = int2(i.pos.xy);\n"
++    "    int2 hi = int2(k_src.zw) - 1;\n"
++    "    float zc = t_lz.Load(int3(p, 0));\n"
++    "    float tol = zc * 0.06 + 1e-4;\n"
++    "    float sum = 0.0, wsum = 0.0;\n"
++    "    int x, y;\n"
++    "\n"
++    "    [unroll] for (y = -2; y <= 1; y++)\n"
++    "        [unroll] for (x = -2; x <= 1; x++) {\n"
++    "            int3 q = int3(clamp(p + int2(x, y), int2(0, 0), hi), 0);\n"
++    "            float w = saturate(1.0 - abs(t_lz.Load(q) - zc) / tol);\n"
++    "            sum += t_ao.Load(q) * w;\n"
++    "            wsum += w;\n"
++    "        }\n"
++    "    return sum / max(wsum, 1e-4);   /* the centre always counts: wsum >= 1 */\n"
++    "}\n"
++    "#endif\n"
++    "\n"
++    "/* ---------------------------------------------------------------- bloom */\n"
++    "#if PASS_BLOOM_PRE || PASS_BLOOM_DOWN || PASS_BLOOM_UP\n"
++    "Texture2D<float4> t_src : register(t9);\n"
++    "SamplerState s_lin : register(s8);\n"
++    "\n"
++    "float3 tap(float2 uv) { return t_src.SampleLevel(s_lin, uv, 0).rgb; }\n"
++    "float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }\n"
++    "#endif\n"
++    "\n"
++    "#if PASS_BLOOM_PRE\n"
++    "/* Full resolution to half: four bilinear taps over the 4x4 the output\n"
++    " * pixel covers, each weighted 1 / (1 + luma) (Karis) so one bright pixel\n"
++    " * does not flicker as a blob, then a soft-knee threshold. In linear light:\n"
++    " * the scene is stored display-encoded, about gamma 2.2. */\n"
++    "float4 ps_main(VSOut i) : SV_Target\n"
++    "{\n"
++    "    float2 uv = i.pos.xy * k_out.xy;\n"
++    "    float2 t = k_src.xy;\n"
++    "    float3 a = pow(max(tap(uv + t * float2(-1, -1)), 0.0), 2.2);\n"
++    "    float3 b = pow(max(tap(uv + t * float2( 1, -1)), 0.0), 2.2);\n"
++    "    float3 c = pow(max(tap(uv + t * float2(-1,  1)), 0.0), 2.2);\n"
++    "    float3 d = pow(max(tap(uv + t * float2( 1,  1)), 0.0), 2.2);\n"
++    "    float wa = 1.0 / (1.0 + luma(a)), wb = 1.0 / (1.0 + luma(b));\n"
++    "    float wc = 1.0 / (1.0 + luma(c)), wd = 1.0 / (1.0 + luma(d));\n"
++    "    float3 col = (a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd);\n"
++    "    /* Brightness as luminance, not the largest channel: a saturated candy\n"
++    "     * red or green is bright in one channel only and should not glow as\n"
++    "     * white does. */\n"
++    "    float br = luma(col);\n"
++    "    float knee = max(k_bloom.y, 1e-4);\n"
++    "    float soft = clamp(br - k_bloom.x + knee, 0.0, 2.0 * knee);\n"
++    "    float contrib;\n"
++    "\n"
++    "    soft = soft * soft / (4.0 * knee + 1e-5);\n"
++    "    contrib = max(soft, br - k_bloom.x) / max(br, 1e-5);\n"
++    "    return float4(col * contrib, 1.0);\n"
++    "}\n"
++    "#endif\n"
++    "\n"
++    "#if PASS_BLOOM_DOWN\n"
++    "/* 13 taps, the Call of Duty: Advanced Warfare downsample: four 2x2 boxes\n"
++    " * at the corners and one in the middle, which does not alias as a 2x2 box\n"
++    " * chain does. */\n"
++    "float4 ps_main(VSOut i) : SV_Target\n"
++    "{\n"
++    "    float2 uv = i.pos.xy * k_out.xy;\n"
++    "    float2 t = k_src.xy;\n"
++    "    float3 A = tap(uv + t * float2(-2, -2)), B = tap(uv + t * float2(0, -2));\n"
++    "    float3 C = tap(uv + t * float2( 2, -2)), D = tap(uv + t * float2(-1, -1));\n"
++    "    float3 E = tap(uv + t * float2( 1, -1)), F = tap(uv + t * float2(-2,  0));\n"
++    "    float3 G = tap(uv),                      H = tap(uv + t * float2( 2,  0));\n"
++    "    float3 I = tap(uv + t * float2(-1,  1)), J = tap(uv + t * float2( 1,  1));\n"
++    "    float3 K = tap(uv + t * float2(-2,  2)), L = tap(uv + t * float2( 0,  2));\n"
++    "    float3 M = tap(uv + t * float2( 2,  2));\n"
++    "    float3 r = (D + E + I + J) * (0.5 / 4.0)\n"
++    "             + (A + B + G + F) * (0.125 / 4.0) + (B + C + H + G) * (0.125 / 4.0)\n"
++    "             + (F + G + L + K) * (0.125 / 4.0) + (G + H + M + L) * (0.125 / 4.0);\n"
++    "    return float4(r, 1.0);\n"
++    "}\n"
++    "#endif\n"
++    "\n"
++    "#if PASS_BLOOM_UP\n"
++    "/* A 3x3 tent over the smaller level, added (blend ONE, ONE) to the level\n"
++    " * above. */\n"
++    "float4 ps_main(VSOut i) : SV_Target\n"
++    "{\n"
++    "    float2 uv = i.pos.xy * k_out.xy;\n"
++    "    float2 t = k_src.xy * k_bloom.w;\n"
++    "    float3 r = tap(uv + t * float2(-1, -1)) + tap(uv + t * float2(0, -1)) * 2.0\n"
++    "             + tap(uv + t * float2( 1, -1)) + tap(uv + t * float2(-1, 0)) * 2.0\n"
++    "             + tap(uv) * 4.0                + tap(uv + t * float2( 1, 0)) * 2.0\n"
++    "             + tap(uv + t * float2(-1,  1)) + tap(uv + t * float2(0,  1)) * 2.0\n"
++    "             + tap(uv + t * float2( 1,  1));\n"
++    "    return float4(r * (1.0 / 16.0), 1.0);\n"
++    "}\n"
++    "#endif\n"
++    "\n"
++    "/* ---------------------------------------------------------------- apply */\n"
++    "#if PASS_APPLY\n"
++    "#ifndef USE_AO\n"
++    "#define USE_AO 0\n"
++    "#endif\n"
++    "#ifndef USE_BLOOM\n"
++    "#define USE_BLOOM 0\n"
++    "#endif\n"
++    "#ifndef USE_LUT\n"
++    "#define USE_LUT 0\n"
++    "#endif\n"
++    "#ifndef USE_GRADE\n"
++    "#define USE_GRADE 0\n"
++    "#endif\n"
++    "#ifndef USE_CAS\n"
++    "#define USE_CAS 0\n"
++    "#endif\n"
++    "#ifndef USE_DEBUG\n"
++    "#define USE_DEBUG 0\n"
++    "#endif\n"
++    "\n"
++    "Texture2D<float4> t_scene : register(t9);\n"
++    "#if USE_AO\n"
++    "Texture2D<float> t_ao : register(t8);          /* blurred, half resolution */\n"
++    "Texture2D<float> t_lz : register(t0);          /* linear depth, half resolution */\n"
++    "Texture2D<float> t_depth : register(t1);       /* device depth, full resolution */\n"
++    "#endif\n"
++    "#if USE_BLOOM\n"
++    "Texture2D<float4> t_bloom : register(t2);\n"
++    "#endif\n"
++    "#if USE_LUT\n"
++    "Texture3D<float4> t_lut : register(t10);\n"
++    "#endif\n"
++    "#if USE_BLOOM || USE_LUT\n"
++    "SamplerState s_lin : register(s8);\n"
++    "#endif\n"
++    "\n"
++    "float3 scene_at(int2 p)\n"
++    "{\n"
++    "    return t_scene.Load(int3(clamp(p, int2(0, 0), int2(k_out.zw) - 1), 0)).rgb;\n"
++    "}\n"
++    "\n"
++    "#if USE_CAS\n"
++    "/* AMD FidelityFX CAS, the sharpen-only form (no scaling): a cross of four\n"
++    " * neighbours with a negative weight set per pixel from the local contrast\n"
++    " * of the 3x3 around it, so edges that are already hard are left alone and\n"
++    " * nothing rings. Before the AO and bloom, so their residual noise is not\n"
++    " * sharpened. The neighbours are k_misc.z pixels away (1 normally;\n"
++    " * RECOMP_POST_SHARPEN_RADIUS, for testing, spreads them to the scale of the\n"
++    " * title's 4-tap soften in the composite at a higher resolution). */\n"
++    "float3 cas(int2 p, float3 e)\n"
++    "{\n"
++    "    int r = max(int(k_misc.z), 1);\n"
++    "    float3 a = scene_at(p + int2(-r, -r)), b = scene_at(p + int2(0, -r));\n"
++    "    float3 c = scene_at(p + int2( r, -r)), d = scene_at(p + int2(-r, 0));\n"
++    "    float3 f = scene_at(p + int2( r,  0)), g = scene_at(p + int2(-r, r));\n"
++    "    float3 h = scene_at(p + int2( 0,  r)), k = scene_at(p + int2( r, r));\n"
++    "    float3 mn = min(min(min(d, e), min(f, b)), h);\n"
++    "    float3 mx = max(max(max(d, e), max(f, b)), h);\n"
++    "    float3 amp, w;\n"
++    "    float peak;\n"
++    "\n"
++    "    mn += min(mn, min(min(a, c), min(g, k)));\n"
++    "    mx += max(mx, max(max(a, c), max(g, k)));\n"
++    "    amp = saturate(min(mn, 2.0 - mx) / max(mx, 1e-5));\n"
++    "    amp = sqrt(amp);\n"
++    "    peak = -1.0 / lerp(8.0, 5.0, saturate(k_misc.x));\n"
++    "    w = amp * peak;\n"
++    "    return saturate((b * w + d * w + f * w + h * w + e) / (1.0 + 4.0 * w));\n"
++    "}\n"
++    "#endif\n"
++    "\n"
++    "#if USE_AO\n"
++    "/* The half-resolution AO up to this pixel: the four nearest values, each\n"
++    " * weighted by bilinear distance and by how close its depth is to this\n"
++    " * pixel's own, so occlusion does not bleed across a silhouette. */\n"
++    "float ao_at(int2 f)\n"
++    "{\n"
++    "    float zf = to_view_z(t_depth.Load(int3(f, 0)));\n"
++    "    float2 x = (float2(f) + 0.5) * 0.5;              /* see the blur: corner-centred */\n"
++    "    int2 i0 = int2(floor(x));\n"
++    "    float2 fr = x - float2(i0);\n"
++    "    int2 hi = int2(k_src.zw) - 1;\n"
++    "    float tol = zf * 0.06 + 1e-4;\n"
++    "    float sum = 0.0, wsum = 0.0;\n"
++    "    int k;\n"
++    "\n"
++    "    if (zf >= k_lin.z * 0.999)\n"
++    "        return 1.0;\n"
++    "    [unroll] for (k = 0; k < 4; k++) {\n"
++    "        int2 o = int2(k & 1, k >> 1);\n"
++    "        int3 q = int3(clamp(i0 + o, int2(0, 0), hi), 0);\n"
++    "        float wb = ((o.x != 0) ? fr.x : 1.0 - fr.x) * ((o.y != 0) ? fr.y : 1.0 - fr.y);\n"
++    "        float wd = saturate(1.0 - abs(t_lz.Load(q) - zf) / tol);\n"
++    "        float w = wb * wd + 1e-5;\n"
++    "        sum += t_ao.Load(q) * w;\n"
++    "        wsum += w;\n"
++    "    }\n"
++    "    return sum / wsum;\n"
++    "}\n"
++    "\n"
++    "/* GTAO's multi-bounce fit (Jimenez et al. 2016): light the occluded\n"
++    " * surfaces would have bounced, from their colour, so bright surfaces do\n"
++    " * not go grey. */\n"
++    "float3 multibounce(float x, float3 alb)\n"
++    "{\n"
++    "    float3 a = 2.0404 * alb - 0.3324;\n"
++    "    float3 b = -4.7951 * alb + 0.6417;\n"
++    "    float3 c = 2.7552 * alb + 0.6903;\n"
++    "    return max(x.xxx, ((x * a + b) * x + c) * x);\n"
++    "}\n"
++    "#endif\n"
++    "\n"
++    "float4 ps_main(VSOut i) : SV_Target\n"
++    "{\n"
++    "    int2 f = int2(i.pos.xy);\n"
++    "    float4 src = t_scene.Load(int3(f, 0));\n"
++    "    float3 c = src.rgb;\n"
++    "\n"
++    "#if USE_DEBUG == 1 && USE_AO\n"
++    "    /* RECOMP_POST_DEBUG=ao: the occlusion alone, before its strength. */\n"
++    "    return float4(ao_at(f).xxx, src.a);\n"
++    "#endif\n"
++    "#if USE_DEBUG == 3 && USE_AO\n"
++    "    /* RECOMP_POST_DEBUG=depth: the view distance, near black to far white\n"
++    "     * on a log scale; where the depth reads as the sky, red with the raw\n"
++    "     * depth in green (1 for the cleared depth) and its low bits in blue. */\n"
++    "    {\n"
++    "        float d = t_depth.Load(int3(f, 0));\n"
++    "        float z = to_view_z(d);\n"
++    "        float near = k_lin.y / (0.0 - k_lin.x);\n"
++    "        if (z >= k_lin.z * 0.999)\n"
++    "            return float4(1, d, frac(d * 4096.0), src.a);\n"
++    "        return float4(saturate(log(max(z, 1e-3) / near) / log(k_lin.z * 0.25 / near)).xxx, src.a);\n"
++    "    }\n"
++    "#endif\n"
++    "#if USE_DEBUG == 2 && USE_BLOOM\n"
++    "    /* RECOMP_POST_DEBUG=bloom: what the bloom adds, display-encoded. */\n"
++    "    return float4(pow(max(t_bloom.SampleLevel(s_lin, (float2(f) + 0.5) * k_out.xy, 0).rgb\n"
++    "                          * k_bloom.z, 0.0), 1.0 / 2.2), src.a);\n"
++    "#endif\n"
++    "\n"
++    "#if USE_CAS\n"
++    "    c = cas(f, c);\n"
++    "#endif\n"
++    "#if USE_AO || USE_BLOOM\n"
++    "    {\n"
++    "        float3 lin = pow(max(c, 0.0), 2.2);\n"
++    "#if USE_AO\n"
++    "        float ao = lerp(1.0, ao_at(f), k_ao.y);\n"
++    "        lin *= multibounce(ao, saturate(lin));\n"
++    "#endif\n"
++    "#if USE_BLOOM\n"
++    "        /* Added as a screen, a + b - a*b: the same as adding where the\n"
++    "         * scene is dark, but it never takes a channel past 1, so a bright\n"
++    "         * colour is not clipped toward white. */\n"
++    "        {\n"
++    "            float3 bl = saturate(t_bloom.SampleLevel(s_lin, (float2(f) + 0.5) * k_out.xy, 0).rgb\n"
++    "                                 * k_bloom.z);\n"
++    "            lin = lin + bl - saturate(lin) * bl;\n"
++    "        }\n"
++    "#endif\n"
++    "        c = pow(max(lin, 0.0), 1.0 / 2.2);\n"
++    "    }\n"
++    "#endif\n"
++    "#if USE_LUT\n"
++    "    {\n"
++    "        float n = k_misc.y;\n"
++    "        float3 u = saturate((saturate(c) - k_dom0.xyz) * k_dom1.xyz);\n"
++    "        float3 g = t_lut.SampleLevel(s_lin, u * ((n - 1.0) / n) + 0.5 / n, 0).rgb;\n"
++    "        c = lerp(saturate(c), g, k_grade.w);\n"
++    "    }\n"
++    "#endif\n"
++    "#if USE_GRADE\n"
++    "    {\n"
++    "        float l = dot(c, float3(0.2126, 0.7152, 0.0722));\n"
++    "        c = lerp(l.xxx, c, k_grade.x);\n"
++    "        c = (c - 0.5) * k_grade.y + 0.5;\n"
++    "        c = pow(saturate(c), k_grade.z);\n"
++    "    }\n"
++    "#endif\n"
++    "    return float4(saturate(c), src.a);\n"
++    "}\n"
++    "#endif\n";

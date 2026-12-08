@@ -1,0 +1,380 @@
+--- a/tools/builder/src/main.rs
++++ b/tools/builder/src/main.rs
+@@ -179,10 +179,21 @@
+ #[derive(Debug)]
+ struct Failure {
+     message: String,
+-    /// The process exit code: 2 for a disc this release does not support.
++    /// The process exit code: 2 for a disc this release does not support,
++    /// 3 for another copy of the game (build, not relink), 4 for something
++    /// the player has to fix first (the file they chose, room on the disk).
+     code: u8,
+ }
+ 
++/// A failure in reading the player's file is theirs to fix (another file, a
++/// finished download, room on the disk): trying the same again cannot help.
++fn players_to_fix(mut f: Failure) -> Failure {
++    if f.code == 1 {
++        f.code = 4;
++    }
++    f
++}
++
+ fn fail<T>(message: impl Into<String>) -> Result<T, Failure> {
+     Err(Failure { message: message.into(), code: 1 })
+ }
+@@ -293,10 +304,21 @@
+         self.0.seek(SeekFrom::Start(offset))?;
+         self.0.read_exact(buffer)
+     }
++}
++
++/// A file as the player knows it: its name, in quotes. A message's first
++/// paragraph is what the launcher shows; the full path and any detail go
++/// after a blank line, for the log and a report.
++fn named(p: &Path) -> String {
++    let name = p.file_name().map(|n| n.to_string_lossy().into_owned())
++        .unwrap_or_else(|| p.display().to_string());
++    format!("\u{201c}{name}\u{201d}")
+ }
+ 
+ fn xiso_error<E: std::fmt::Debug>(iso: &Path, e: E) -> Failure {
+-    Failure { message: format!("{} is not an Xbox disc image ({e:?})", iso.display()), code: 1 }
++    Failure { message: format!("{} isn't an Xbox disc image, or it is damaged (an unfinished \
++                                download or copy is the usual reason).\n\n{}: {e:?}",
++                               named(iso), iso.display()), code: 1 }
+ }
+ 
+ /// Every file of the image into `out`.
+@@ -339,7 +361,9 @@
+             while pos < size {
+                 let n = ((size - pos) as usize).min(buf.len());
+                 xdvdfs::blockdev::BlockDeviceRead::read(&mut dev, start + pos, &mut buf[..n])
+-                    .or_else(|e| fail(format!("reading {}: {e}", iso.display())))?;
++                    .or_else(|e| fail(format!("{} ends early or cannot be read, so it is damaged or \
++                                                 incomplete (an unfinished download or copy is the usual \
++                                                 reason).\n\n{}: {e}", named(iso), iso.display())))?;
+                 f.write_all(&buf[..n])
+                     .or_else(|e| fail(format!("writing {}: {e}", dest.display())))?;
+                 pos += n as u64;
+@@ -556,7 +580,159 @@
+     Ok(())
+ }
+ 
++/// Free bytes on the disk holding `dir`, from `df` (every Mac and Linux has
++/// it); None where it cannot be told, which is never a reason to stop.
++fn free_bytes(dir: &Path) -> Option<u64> {
++    if cfg!(windows) {
++        return None;
++    }
++    let out = Command::new("/bin/df").arg("-Pk").arg(dir).output().ok()?;
++    let text = String::from_utf8_lossy(&out.stdout);
++    let line = text.lines().nth(1)?;
++    line.split_whitespace().nth(3)?.parse::<u64>().ok().map(|k| k * 1024)
++}
++
++fn gb(b: u64) -> String {
++    format!("{:.1} GB", b as f64 / 1e9)
++}
++
++/// Stop before starting when the disk clearly cannot hold the result.
++fn check_space(user: &Path, need: u64) -> Result<(), Failure> {
++    match free_bytes(user) {
++        Some(free) if free < need => fail(format!(
++            "There isn't enough free space on your Mac for the game: it needs about {} and \
++             there is {} free. Free some space and try again.", gb(need), gb(free))),
++        _ => Ok(()),
++    }
++}
++
++/// What kind of archive a file is, by its first bytes, or None for anything
++/// else (a disc image, or not a known archive).
++fn archive_kind(path: &Path) -> Option<&'static str> {
++    let mut head = [0u8; 8];
++    let n = File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
++    let h = &head[..n];
++    if h.starts_with(b"PK\x03\x04") {
++        Some("zip")
++    } else if h.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
++        Some("7z")
++    } else if h.starts_with(b"Rar!") {
++        Some("RAR")
++    } else if h.starts_with(&[0x1F, 0x8B]) {
++        Some("gzip")
++    } else {
++        None
++    }
++}
++
++/// The one Xbox disc image (.iso, .xiso) in `dir` or its folders, up to
++/// three deep, leaving out the hidden ones and macOS's __MACOSX. More than
++/// one is an error: the player has to say which.
++fn single_image_in(dir: &Path) -> Result<Option<PathBuf>, Failure> {
++    fn walk(dir: &Path, depth: u32, found: &mut Vec<PathBuf>) {
++        let Ok(entries) = fs::read_dir(dir) else { return };
++        for e in entries.flatten() {
++            let name = e.file_name().to_string_lossy().to_string();
++            if name.starts_with('.') || name == "__MACOSX" {
++                continue;
++            }
++            let p = e.path();
++            let lower = name.to_lowercase();
++            if p.is_dir() {
++                if depth < 3 {
++                    walk(&p, depth + 1, found);
++                }
++            } else if lower.ends_with(".iso") || lower.ends_with(".xiso") {
++                found.push(p);
++            }
++        }
++    }
++    let mut found = Vec::new();
++    walk(dir, 1, &mut found);
++    match found.len() {
++        0 => Ok(None),
++        1 => Ok(found.pop()),
++        _ => {
++            found.sort();
++            let names: Vec<String> = found.iter()
++                .map(|p| p.strip_prefix(dir).unwrap_or(p).display().to_string()).collect();
++            fail(format!("{} holds more than one disc image ({}). Choose the one to use.\n\n{}",
++                         named(dir), names.join(", "), dir.display()))
++        }
++    }
++}
++
++/// A folder in `dir` (or `dir` itself), up to three deep, that holds the
++/// game's own files.
++fn game_folder_in(dir: &Path, depth: u32) -> Option<PathBuf> {
++    if dir.join("default.xbe").is_file() {
++        return Some(dir.to_path_buf());
++    }
++    if depth >= 3 {
++        return None;
++    }
++    for e in fs::read_dir(dir).ok()?.flatten() {
++        let name = e.file_name().to_string_lossy().to_string();
++        if name.starts_with('.') || name == "__MACOSX" || !e.path().is_dir() {
++            continue;
++        }
++        if let Some(found) = game_folder_in(&e.path(), depth + 1) {
++            return Some(found);
++        }
++    }
++    None
++}
++
++/// A zip of the disc image (how it is often kept) or of the game's files,
++/// unpacked into `partial` as the game folder: the image is unzipped beside
++/// it, extracted, and removed again.
++fn unzip_game(zip: &Path, user: &Path, partial: &Path) -> Result<(), Failure> {
++    let tmp = user.join("unzip.partial");
++    remove_owned(&tmp)?;
++    fs::create_dir_all(&tmp).or_else(|e| fail(format!("cannot create {}: {e}", tmp.display())))?;
++    progress("game", 0, 1, "unzipping");
++    let mut cmd = if cfg!(target_os = "macos") {
++        let mut c = Command::new("/usr/bin/ditto");
++        c.arg("-x").arg("-k").arg(zip).arg(&tmp);
++        c
++    } else if cfg!(windows) {
++        let mut c = Command::new("tar");
++        c.arg("-x").arg("-f").arg(zip).arg("-C").arg(&tmp);
++        c
++    } else {
++        let mut c = Command::new("unzip");
++        c.arg("-q").arg("-o").arg(zip).arg("-d").arg(&tmp);
++        c
++    };
++    let out = cmd.output().or_else(|e| fail(format!("cannot unzip {}: {e}", zip.display())))?;
++    if !out.status.success() {
++        let _ = remove_owned(&tmp);
++        return fail(format!("{} could not be unzipped. It may be damaged or still \
++                             downloading.\n\n{}: {}", named(zip), zip.display(),
++                            String::from_utf8_lossy(&out.stderr).trim()));
++    }
++    let result = if let Some(image) = single_image_in(&tmp)? {
++        extract_iso(&image, partial)
++    } else if let Some(folder) = game_folder_in(&tmp, 1) {
++        remove_owned(partial)?;
++        fs::rename(&folder, partial)
++            .or_else(|e| fail(format!("cannot move the unzipped game into place: {e}")))
++    } else {
++        fail(format!("{} has no Xbox disc image (.iso) or game files (default.xbe) in it.\n\n{}",
++                     named(zip), zip.display()))
++    };
++    let _ = remove_owned(&tmp);
++    result
++}
++
+ fn prepare_game(source: &Path, user: &Path) -> Result<(), Failure> {
++    // A folder that holds a disc image rather than the game's files (the
++    // folder a download unpacked into): use the image in it.
++    if source.is_dir() && !source.join("default.xbe").is_file() {
++        if let Some(image) = single_image_in(source)? {
++            return prepare_game(&image, user);
++        }
++    }
+     let game = user.join("game");
+     let record_path = user.join("source.json");
+     rescue_saves(&user.join("game.partial"), &game)?;
+@@ -582,11 +758,27 @@
+         }
+         let partial = user.join("game.partial");
+         remove_owned(&partial)?;
++        // The game's files take about the image's size, the build ~0.4 GB;
++        // a zip unpacks to its image first (the zip is about 3/4 of it).
++        let kind = archive_kind(source);
++        let need = match kind {
++            Some("zip") => meta.len() * 3 + (400 << 20),
++            _ => meta.len() + (400 << 20),
++        };
++        check_space(user, need)?;
+         progress("game", 0, 1, "");
+-        extract_iso(source, &partial)?;
++        match kind {
++            Some("zip") => unzip_game(source, user, &partial)?,
++            Some(other) => return fail(format!(
++                "{} is a {other} archive. Open it first (double-click it, or use an app such \
++                 as The Unarchiver), then choose the .iso that comes out of it.\n\n{}",
++                named(source), source.display())),
++            None => extract_iso(source, &partial)?,
++        }
+         if !partial.join("default.xbe").is_file() {
+             remove_owned(&partial)?;
+-            return fail(format!("{} has no default.xbe: it is not a game disc", source.display()));
++            return fail(format!("{} has no default.xbe, so it is not a game disc.\n\n{}",
++                                named(source), source.display()));
+         }
+         carry_saves(&game, &partial)?;
+         remove_owned(&game)?;
+@@ -594,9 +786,12 @@
+             .or_else(|e| fail(format!("cannot move the extracted game into place: {e}")))?;
+     } else {
+         if !source.join("default.xbe").is_file() {
+-            return fail(format!("{} has no default.xbe: choose the folder the game's \
+-                                 files are in, or the disc image", source.display()));
++            return fail(format!("{} has no default.xbe. Choose the folder the game's \
++                                 files are in, or the disc image.\n\n{}",
++                                named(source), source.display()));
+         }
++        // A folder is linked, not copied: the build itself is ~0.4 GB.
++        check_space(user, 600 << 20)?;
+         progress("game", 0, 1, "");
+         let partial = user.join("game.partial");
+         remove_owned(&partial)?;
+@@ -1037,14 +1232,16 @@
+         },
+     };
+     let source = fs::canonicalize(&source).map(plain)
+-        .or_else(|e| fail(format!("{}: {e}", source.display())))?;
++        .map_err(|e| Failure { message: format!("{} can't be found or opened. It may have been \
++                                                 moved, renamed or deleted: choose it again.\n\n{}: {e}",
++                                                 named(&source), source.display()), code: 4 })?;
+     let log = user.join("build.log");
+     let _ = fs::write(&log, format!("xboxrecomp-build {} for {} {}\n",
+                                     env!("CARGO_PKG_VERSION"), release.title_name, release.version));
+     emit(json!({"event": "start", "title": release.title_name, "user_dir": user,
+                 "source": source, "log": log}));
+ 
+-    prepare_game(&source, &user)?;
++    prepare_game(&source, &user).map_err(players_to_fix)?;
+     let image = check_disc(release, &user)?;
+     lift(release, &image, &user, &log)?;
+     let built = build(release, &user, &log)?;
+@@ -1081,7 +1278,9 @@
+         return fail("relink needs --source <iso or folder>");
+     };
+     let source = fs::canonicalize(&source).map(plain)
+-        .or_else(|e| fail(format!("{}: {e}", source.display())))?;
++        .map_err(|e| Failure { message: format!("{} can't be found or opened. It may have been \
++                                                 moved, renamed or deleted: choose it again.\n\n{}: {e}",
++                                                 named(&source), source.display()), code: 4 })?;
+     let log = user.join("build.log");
+     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log) {
+         let _ = writeln!(f, "relink from {}", source.display());
+@@ -1094,13 +1293,13 @@
+                          release.title_name, release.boot_xbe(), stamp.xbe_sha1),
+         code: 3,
+     };
+-    if source.is_dir() {
++    if source.is_dir() && source.join(release.boot_xbe()).is_file() {
+         let sha1 = sha1_file(&source.join(release.boot_xbe()))?;
+         if sha1 != stamp.xbe_sha1 {
+             return Err(different(&sha1));
+         }
+     }
+-    prepare_game(&source, &user)?;
++    prepare_game(&source, &user).map_err(players_to_fix)?;
+     let sha1 = sha1_file(&user.join("game").join(release.boot_xbe()))?;
+     if sha1 != stamp.xbe_sha1 {
+         let _ = fs::remove_file(user.join("build.json"));
+@@ -1166,9 +1365,18 @@
+         });
+     match result {
+         Ok(()) => ExitCode::SUCCESS,
+-        Err(f) => {
++        Err(mut f) => {
++            // Whatever ran out of room (an extraction, the compiler, a copy)
++            // says so in its own words; say it once in the player's.
++            if f.message.contains("No space left on device") || f.message.contains("os error 28")
++                || f.message.contains("There is not enough space on the disk")
++                || f.message.contains("NoSpaceLeft") {
++                f.message = format!("Your Mac ran out of disk space during the build. Free some \
++                                     space (about 4 GB is plenty) and try again.\n\n{}", f.message);
++                f.code = 4;
++            }
+             emit(json!({"event": "error", "message": f.message, "unsupported": f.code == 2,
+-                        "rebuild": f.code == 3}));
++                        "rebuild": f.code == 3, "player": f.code == 4}));
+             ExitCode::from(f.code)
+         }
+     }
+@@ -1183,9 +1391,48 @@
+         let _ = fs::remove_dir_all(&d);
+         fs::create_dir_all(&d).unwrap();
+         d
++    }
++
++    #[test]
++    fn archives_are_told_by_their_first_bytes() {
++        let d = scratch("archives");
++        for (name, bytes, kind) in [("a.zip", &b"PK\x03\x04rest"[..], Some("zip")),
++                                    ("a.7z", &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 0][..], Some("7z")),
++                                    ("a.rar", &b"Rar!\x1a\x07"[..], Some("RAR")),
++                                    ("a.iso", &b"MICROSOFT*XBOX*MEDIA"[..], None),
++                                    ("empty", &b""[..], None)] {
++            fs::write(d.join(name), bytes).unwrap();
++            assert_eq!(archive_kind(&d.join(name)), kind, "{name}");
++        }
++        let _ = fs::remove_dir_all(&d);
+     }
+ 
+     #[test]
++    fn the_one_disc_image_in_a_folder_is_found() {
++        let d = scratch("image-in");
++        fs::create_dir_all(d.join("Game (USA)/ISO")).unwrap();
++        fs::create_dir_all(d.join("__MACOSX/ISO")).unwrap();
++        fs::write(d.join("Game (USA)/ISO/game.ISO"), b"x").unwrap();
++        fs::write(d.join("__MACOSX/ISO/._game.iso"), b"x").unwrap();
++        fs::write(d.join("readme.txt"), b"x").unwrap();
++        assert_eq!(single_image_in(&d).unwrap(), Some(d.join("Game (USA)/ISO/game.ISO")));
++        fs::write(d.join("other.xiso"), b"x").unwrap();
++        assert!(single_image_in(&d).is_err());
++        assert_eq!(single_image_in(&d.join("__MACOSX")).unwrap(), None);
++        let _ = fs::remove_dir_all(&d);
++    }
++
++    #[test]
++    fn the_game_files_in_an_unzipped_folder_are_found() {
++        let d = scratch("folder-in");
++        fs::create_dir_all(d.join("Game/files")).unwrap();
++        fs::write(d.join("Game/files/default.xbe"), b"xbe").unwrap();
++        assert_eq!(game_folder_in(&d, 1), Some(d.join("Game/files")));
++        assert_eq!(game_folder_in(&d.join("Game/files"), 1), Some(d.join("Game/files")));
++        let _ = fs::remove_dir_all(&d);
++    }
++
++    #[test]
+     fn a_mirror_links_the_game_and_leaves_its_saves_out() {
+         let d = scratch("mirror");
+         let (src, out) = (d.join("src"), d.join("out"));

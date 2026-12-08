@@ -1,0 +1,163 @@
+Title project: defaults, launcher and release recipe for The Cat in the Hat
+
+- src/title_defaults.c: the title's default settings (the look checked in
+  play, frame interpolation off) and its rows for the launcher's GAME tab
+  (patch 0040): shadow edges, ambient shading, glow, sharpening, rim light,
+  better water, company logos, pause in the background.
+- main.c installs the defaults before anything reads a setting. A settings
+  file that already has the keys is unaffected.
+- CMakeLists.txt: title_defaults.c in the game, and
+  recomp_add_launcher(catinthehat_recomp_launcher ... DEFAULTS ROWS).
+- config/releases/catinthehat.json: the recipe for a self-building release
+  (tools/release/make_release.py), with the one default.xbe tested.
+
+Title project and recipe only (not tracked by the clone: apply with
+`patch -p1 -d recompose`). Needs 0040.
+
+Verified 2026-11-26: the game and the launcher build; the launcher's GAME tab
+shows the rows at their defaults; a 24 s scripted run of Boiler draws as
+before (q-def1). The release itself has not been made.
+
+diff -ruN a/config/releases/catinthehat.json b/config/releases/catinthehat.json
+--- a/config/releases/catinthehat.json	1969-12-31 17:00:00
++++ b/config/releases/catinthehat.json	2026-11-26 16:09:28
+@@ -0,0 +1,14 @@
++{
++  "title_name": "The Cat in the Hat",
++  "title_id": "56550028",
++  "project": "../../titles/catinthehat",
++  "exe": "catinthehat_recomp",
++  "launcher": "catinthehat_recomp_launcher",
++  "release_name": "catinthehat",
++  "images": [
++    {
++      "sha1": "c2c8aafabefb2ad671fb709f61526bfdb4868f9d",
++      "name": "the disc the port was made from"
++    }
++  ]
++}
+diff -ruN a/titles/catinthehat/CMakeLists.txt b/titles/catinthehat/CMakeLists.txt
+--- a/titles/catinthehat/CMakeLists.txt	2026-11-26 16:07:47
++++ b/titles/catinthehat/CMakeLists.txt	2026-11-26 16:09:28
+@@ -78,6 +78,7 @@
+ set(GAME_SOURCES
+     src/main.c
+     src/recomp_manual.c
++    src/title_defaults.c
+     # Add game-specific sources here, e.g.:
+     # src/asset_loader.c
+     # src/custom_renderer.c
+@@ -188,3 +189,11 @@
+ # model, shadow, haze, sprite), c[6] (water), c[12] (bubble) and c[-42]
+ # (skinned characters), as 96 + n.
+ recomp_title_widescreen(HOR_PLUS REGISTER 96 102 108 54)
++
++# The launcher: first-run set-up in a self-building release, the settings and
++# Play. DEFAULTS and ROWS: this title's defaults and its GAME tab
++# (src/title_defaults.c).
++if(COMMAND recomp_add_launcher)
++    recomp_add_launcher(${PROJECT_NAME}_launcher $<TARGET_FILE_NAME:${PROJECT_NAME}>
++        DEFAULTS src/title_defaults.c ROWS BRAND "Cat in the Hat Mac Port")
++endif()
+diff -ruN a/titles/catinthehat/src/main.c b/titles/catinthehat/src/main.c
+--- a/titles/catinthehat/src/main.c	2026-11-26 16:07:47
++++ b/titles/catinthehat/src/main.c	2026-11-26 16:09:28
+@@ -436,6 +436,16 @@
+     (void)argc;
+     (void)argv;
+ 
++    /* The title's own defaults (title_defaults.c), before anything reads a
++     * setting: what a new settings file is written with, and what a lookup
++     * answers when neither the environment nor the file has the key. */
++    {
++        extern const char *const recomp_title_settings[];
++        extern void recomp_title_defaults_install(const char *const *bindings,
++                                                  const char *const *settings);
++        recomp_title_defaults_install(NULL, recomp_title_settings);
++    }
++
+     /* Before anything prints: a windowed program has nowhere to print
+      * unless this says where. */
+     host_setup_output(g_log_path, sizeof g_log_path);
+diff -ruN a/titles/catinthehat/src/title_defaults.c b/titles/catinthehat/src/title_defaults.c
+--- a/titles/catinthehat/src/title_defaults.c	1969-12-31 17:00:00
++++ b/titles/catinthehat/src/title_defaults.c	2026-11-26 16:09:28
+@@ -0,0 +1,78 @@
++/*
++ * title_defaults.c -- The Cat in the Hat's own defaults and launcher rows.
++ *
++ * Built into the game (main.c installs the settings before anything reads
++ * one) and into its launcher (recomp_add_launcher ... DEFAULTS ... ROWS), so
++ * both start from the same values and the launcher's GAME tab shows the
++ * settings the toolkit has no row for.
++ *
++ * The defaults are the look checked in play: 3x, widescreen, full screen,
++ * soft shadows, ambient shading, a mild glow and sharpening, better water,
++ * the company logos skipped. Frame interpolation stays off (1): see patch
++ * 0038 in the port's notes.
++ */
++#include <stddef.h>
++#include "recomp_config.h"
++
++const char *const recomp_title_bindings[] = { NULL };
++
++const char *const recomp_title_settings[] = {
++    "resolution_scale",    "3",
++    "widescreen",          "1",
++    "fullscreen",          "1",
++    "anisotropy",          "16",
++    "post_soften",         "sharp",
++    "frame_interp",        "1",
++    "post_ao",             "1",
++    "post_ao_strength",    "0.60",
++    "post_bloom",          "1",
++    "post_bloom_strength", "0.06",
++    "post_bloom_threshold","0.80",
++    "post_sharpen",        "0.40",
++    "resolve_filter",      "sharp",
++    "shadow_soft",         "1.5",
++    "post_rim",            "0",
++    "water",               "1",
++    "skip_movies",         "vug, universal, dreamworks, magenta",
++    "pause_in_background", "1",
++    NULL
++};
++
++static const char *const k_off_on_v[] = { "0", "1", NULL };
++static const char *const k_off_on_l[] = { "Off", "On", NULL };
++static const char *const k_soft_v[]   = { "0", "1.5", NULL };
++static const char *const k_soft_l[]   = { "As the console", "Soft", NULL };
++static const char *const k_sharp_v[]  = { "0", "0.20", "0.40", "0.60", NULL };
++static const char *const k_sharp_l[]  = { "Off", "Light", "Medium", "Strong", NULL };
++static const char *const k_rim_v[]    = { "0", "0.30", "0.60", NULL };
++static const char *const k_rim_l[]    = { "Off", "Light", "Strong", NULL };
++static const char *const k_logo_v[]   = { "none", "vug, universal, dreamworks, magenta", NULL };
++static const char *const k_logo_l[]   = { "Play them", "Skip them", NULL };
++
++const RecompTitleRow recomp_title_rows[] = {
++    { "shadow_soft", "Shadow edges",
++      "Soften the edge of the shadows under the Cat and the creatures.",
++      k_soft_v, k_soft_l },
++    { "post_ao", "Ambient shading",
++      "A soft shadow where surfaces meet: corners, under ledges, behind crates.",
++      k_off_on_v, k_off_on_l },
++    { "post_bloom", "Glow",
++      "A mild glow around the brightest parts of the picture.",
++      k_off_on_v, k_off_on_l },
++    { "post_sharpen", "Sharpening",
++      "Sharpen the 3D picture. The menus and the HUD are left as they are.",
++      k_sharp_v, k_sharp_l },
++    { "post_rim", "Rim light",
++      "A thin edge of light on characters against the background. Not the console's look.",
++      k_rim_v, k_rim_l },
++    { "water", "Better water",
++      "Refraction and highlights on the water in Trouble Bath and Wishy Washy.",
++      k_off_on_v, k_off_on_l },
++    { "skip_movies", "Company logos",
++      "The four logo movies before the title screen. The game's own movies always play.",
++      k_logo_v, k_logo_l },
++    { "pause_in_background", "Pause in the background",
++      "Hold the game and its sound while another window is in front.",
++      k_off_on_v, k_off_on_l },
++    { NULL, NULL, NULL, NULL, NULL }
++};

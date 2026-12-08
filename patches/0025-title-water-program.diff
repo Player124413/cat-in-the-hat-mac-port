@@ -1,0 +1,36 @@
+Title project: tell the `water` setting which program is The Cat in the Hat's water.
+
+Sets defaults (the user's environment wins) for patch 0025's runtime water:
+RECOMP_D3D8_WATER_PROGRAM=0xB46DF9BB, the hash d3d8_replay prints for the
+water's vertex program (water.xvu, Trouble Bath and Wishy Washy), and
+RECOMP_D3D8_WATER_PROJ_REG=102, its camera register (c[6..9]): the program
+moves the vertex before projecting it, which the runtime's own projection
+detection doesn't follow. Without `water` above 0 these do nothing.
+
+Apply with `patch -p1 -d recompose` (titles/catinthehat is not tracked by
+the clone). No re-lift needed, only the build.
+
+--- a/titles/catinthehat/src/main.c
++++ b/titles/catinthehat/src/main.c
+@@ -549,6 +549,21 @@
+     setenv("RECOMP_DS3D_VOICE_DATA", "1", 0);
+ #endif
+ 
++    /* The water's vertex program (water.xvu; Trouble Bath and Wishy Washy),
++     * by the hash d3d8_replay prints, so the `water` setting knows which
++     * draws are water (src/d3d/d3d8_water.c), and its camera register: it
++     * multiplies by c[6..9] (102 in the runtime's numbering) after moving
++     * the vertex, which the runtime's own detection does not follow. */
++#if defined(_WIN32)
++    if (!getenv("RECOMP_D3D8_WATER_PROGRAM"))
++        _putenv("RECOMP_D3D8_WATER_PROGRAM=0xB46DF9BB");
++    if (!getenv("RECOMP_D3D8_WATER_PROJ_REG"))
++        _putenv("RECOMP_D3D8_WATER_PROJ_REG=102");
++#else
++    setenv("RECOMP_D3D8_WATER_PROGRAM", "0xB46DF9BB", 0);
++    setenv("RECOMP_D3D8_WATER_PROJ_REG", "102", 0);
++#endif
++
+     /* Step 5b: the emulated APU, when its registers are trapped.
+      *
+      * RECOMP_AC97_READY makes the memory layout report the audio codec as

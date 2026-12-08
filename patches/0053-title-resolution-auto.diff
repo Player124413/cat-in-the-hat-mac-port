@@ -1,0 +1,23 @@
+diff --git a/titles/catinthehat/src/title_defaults.c b/titles/catinthehat/src/title_defaults.c
+index 116da2e..69844b0 100644
+--- a/titles/catinthehat/src/title_defaults.c
++++ b/titles/catinthehat/src/title_defaults.c
+@@ -6,7 +6,8 @@
+  * both start from the same values and the launcher's GAME tab shows the
+  * settings the toolkit has no row for.
+  *
+- * The defaults are the look checked in play: 3x, widescreen, full screen,
++ * The defaults are the look checked in play: 3x (2x on a base M1 or M2:
++ * recomp_host_recommended_scale), widescreen, full screen,
+  * soft shadows, ambient shading, a mild glow and sharpening, better water,
+  * the company logos skipped. Frame interpolation stays off (1): see patch
+  * 0038 in the port's notes.
+@@ -20,7 +21,7 @@
+ const char *const recomp_title_bindings[] = { NULL };
+ 
+ const char *const recomp_title_settings[] = {
+-    "resolution_scale",    "3",
++    "resolution_scale",    "auto",   /* 3, or 2 on a base M1 or M2 */
+     "widescreen",          "1",
+     "fullscreen",          "1",
+     "anisotropy",          "16",

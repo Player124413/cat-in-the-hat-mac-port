@@ -1,0 +1,91 @@
+An empty texture stage reads opaque black (0,0,0,1) in a register combiner, not white.
+
+When a title binds no texture to a stage that its pixel shader still reads,
+the device used to bind a 1x1 opaque white placeholder. The NV2A gives such a
+stage zero: xemu's pixel shader generator writes vec4(0.0, 0.0, 0.0, 1.0)
+for a stage with no texture (hw/xbox/nv2a/pgraph/glsl/psh.c). The Cat in the
+Hat's Wishy Washy level draws its world with vertex program 0x10000 and a
+combiner that reads stage 1 with nothing bound:
+    stage 0: r1 = v0*t0 + c0*t1
+    stage 1: r0 = r1 + r1
+With t1 white, every surface saturated to white, with all upgrades on or off.
+With black it draws the level.
+
+The fixed-function path is unaffected: it leaves out a stage with no texture
+that reads D3DTA_TEXTURE (d3d8_shaders.c) and never samples the placeholder.
+A texture the HLE could not mirror still gets white (hle_d3d8_texture.c,
+white_texture), as before. RECOMP_D3D8_EMPTY_STAGE=white brings back the old
+placeholder.
+
+src/d3d/d3d8_device.c (empty_stage_view), a comment in
+src/hle/hle_d3d8_texture.c. Applies on top of 0001-0025.
+
+Verified 2026-11-26 on macOS: ten captured frames (Trouble Bath, Wishy Washy,
+front end, hall, clock level) replayed with white and with black. Only the
+Wishy Washy frame changes (51% of its pixels); the other nine are identical.
+Live run washp3-on at the play/ settings (see docs/bringup.md).
+Shared renderer code: needs the Windows TS2/BLiNX regression before upstream.
+
+diff -ru a/src/d3d/d3d8_device.c b/src/d3d/d3d8_device.c
+--- a/src/d3d/d3d8_device.c	2026-11-26 00:30:07
++++ b/src/d3d/d3d8_device.c	2026-11-26 00:30:07
+@@ -1499,11 +1499,15 @@
+     return S_OK;
+ }
+ 
+-/* What an empty stage samples: opaque white, so a register combiner that
+- * reads the stage's texture register gets white, as the HLE's own
+- * placeholder gave it before the device knew the stage was empty. The
+- * fixed-function path does not sample it at all: a stage with no texture
+- * that reads D3DTA_TEXTURE is disabled there (d3d8_shaders.c). */
++/* What an empty stage samples: opaque black (0,0,0,1), which is what a
++ * register combiner reads from a texture register whose stage has no
++ * texture on the NV2A (xemu gives a disabled stage vec4(0,0,0,1) in its
++ * generated pixel shader). Cat in the Hat's Wishy Washy level draws its
++ * world with r1 = v0*t0 + c0*t1, r0 = r1 + r1 and nothing on stage 1:
++ * with the opaque white this used to be, every surface saturated to white.
++ * RECOMP_D3D8_EMPTY_STAGE=white restores the old placeholder.
++ * The fixed-function path does not sample it at all: a stage with no
++ * texture that reads D3DTA_TEXTURE is disabled there (d3d8_shaders.c). */
+ static RhiView *empty_stage_view(void)
+ {
+     static RhiView *view;
+@@ -1512,17 +1516,21 @@
+     RhiSubresourceData init;
+     RhiViewDesc vd;
+     RhiImage *img;
+-    static const uint32_t white = 0xFFFFFFFFu;
++    static uint32_t texel = 0xFF000000u;   /* B8G8R8A8: A=1, RGB=0 */
++    const char *mode;
+ 
+     if (view || tried || !rhi_device_ready())
+         return view;
+     tried = 1;
++    mode = getenv("RECOMP_D3D8_EMPTY_STAGE");
++    if (mode && strcmp(mode, "white") == 0)
++        texel = 0xFFFFFFFFu;
+     memset(&d, 0, sizeof d);
+     d.type = RHI_IMAGE_2D;
+     d.width = d.height = d.depth = d.mip_levels = d.samples = 1;
+     d.format = RHI_FORMAT_B8G8R8A8_UNORM;
+     d.bind = RHI_BIND_SAMPLED;
+-    init.data = &white;
++    init.data = &texel;
+     init.row_pitch = init.slice_pitch = 4;
+     if (!(img = rhi_image_create(&d, &init)))
+         return NULL;
+diff -ru a/src/hle/hle_d3d8_texture.c b/src/hle/hle_d3d8_texture.c
+--- a/src/hle/hle_d3d8_texture.c	2026-11-26 00:30:07
++++ b/src/hle/hle_d3d8_texture.c	2026-11-26 00:30:07
+@@ -2391,8 +2391,9 @@
+          * bound but this file could not mirror gets opaque white instead.
+          *
+          * A stage the title left empty is passed on as empty. The host
+-         * device then binds white itself, so a combiner reads what it read
+-         * before, and its fixed-function path knows the stage has no texture
++         * device then binds opaque black itself, which is what the NV2A's
++         * combiners read from a stage with no texture (d3d8_device.c,
++         * empty_stage_view), and its fixed-function path knows the stage has no texture
+          * and leaves it out where it reads one (d3d8_shaders.c). Passed as
+          * white, the stage overwrote everything before it: BLiNX's title
+          * movie came out white. */

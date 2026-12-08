@@ -1,0 +1,193 @@
+Input scripts can time a step by the title's frames, not only by the clock.
+
+RECOMP_INPUT_SEQ steps were due at a wall-clock time (or a guest tick, which
+this title never advances). A load that takes a second longer on one run --
+the HD movies, a cold disk cache -- then shifts every later press under the
+title, and a 60-step route into a level ends somewhere else. Two new forms:
+
+  f<n>:<ctrl>[:<hold ms>]   pressed once the title has shown n frames
+                            (hle_d3d8_shadow_swaps)
+  +f<n>:<ctrl>[:<hold ms>]  pressed n frames after the step before it was
+                            first pressed
+
+The hold stays in real milliseconds from the press, so a held START on a
+movie the title decodes itself (which shows few frames) does not stretch.
+A front end is not steady in frames, so a route keeps its menus on the clock
+and goes by +f from the first step in play. Also:
+
+  RECOMP_INPUT_SEQ_LOG=1        logs each step's first press, with its time
+                                and frame
+  RECOMP_INPUT_RECORD_FRAMES=1  the recorder writes f<frame> steps
+
+src/hle/input_host.c only. Applies on top of 0001-0027.
+
+Verified 2026-11-26 on macOS: the 69-step route into Wishy Washy (wall clock
+for the front end, +f steps from the hall on) reached the level at the play/
+settings with HD movies on, where the same route on the wall clock alone had
+ended up a minute behind the title.
+Shared runtime code (only active with RECOMP_INPUT_SEQ): needs the Windows
+TS2/BLiNX regression before upstream.
+
+--- a/src/hle/input_host.c
++++ b/src/hle/input_host.c
+@@ -24,6 +24,9 @@
+ #include "input_bindings.h"
+ #include "recomp_lockstep.h"   /* recomp_lockstep_tick: t<tick> steps */
+ 
++/* hle_d3d8.c: the title's Swaps so far, for f<frame> steps. */
++unsigned long hle_d3d8_shadow_swaps(void);
++
+ /* <windows.h> on Windows, the POSIX shim (GetTickCount64) elsewhere. */
+ #include "platform/xbox_winnt.h"
+ 
+@@ -136,10 +139,32 @@
+  * (recomp_lockstep.h) instead, held for its ms in 60ths of a second: a run
+  * that slows down -- one writing a frame dump every frame -- still presses
+  * at the frame meant, which the wall clock cannot promise. Menus can keep
+- * the wall clock and the play that follows go by the frame. */
++ * the wall clock and the play that follows go by the frame.
++ *
++ * A step whose time is f<frame> (f2400:a) is due at the title's own frame
++ * count -- its Swaps, as the shadow renderer counts them
++ * (hle_d3d8_shadow_swaps) -- and held for its ms of real time from the
++ * moment that frame came. Not in frames: a title's own movie decoder draws
++ * without a Swap (the Cat in the Hat's boot logos take 18 s and 7 frames),
++ * so a press there held for 12 frames would be held for half a minute.
++ * Movies played by the host's replacement player leave the count as the
++ * originals do.
++ *
++ * +f<n> (+f150:a) is due n frames after the step before it first pressed,
++ * so drift earlier in a run -- a load that took longer, a menu that came up
++ * late -- moves the rest of the route with it instead of under it. A front
++ * end is not steady in frames (loads, and movies the title decodes itself,
++ * draw few or none), so a route keeps its menus on the wall clock and goes
++ * by +f from the first step in play. Unlike t<tick> it needs no lockstep: it is for a title that
++ * never calls recomp_lockstep_frame, where a test route should still press
++ * at the same screen when something outside the game (a movie that takes
++ * longer to open, a slower machine, a window macOS throttles) moves the wall
++ * clock. A stretch where the title draws nothing, such as a blocking load,
++ * holds the script too, which is what a route wants. */
+ #define SEQ_MAX 1024
+ #define SEQ_PORTS 4
+-struct seq_step { unsigned long at, hold; int keys[4]; int nkeys; int by_tick; };
++struct seq_step { unsigned long at, hold; int keys[4]; int nkeys; int by_tick, by_frame, said;
++                  unsigned long long frame_t; unsigned long said_frame; };
+ static struct seq_step s_seq[SEQ_PORTS][SEQ_MAX];
+ static int s_seq_count[SEQ_PORTS] = { -1, -1, -1, -1 };
+ static unsigned long long s_seq_t0;
+@@ -162,6 +187,14 @@
+             s->by_tick = 1;
+             p++;
+             len--;
++        } else if (*p == 'f') {
++            s->by_frame = 1;
++            p++;
++            len--;
++        } else if (p[0] == '+' && p[1] == 'f') {
++            s->by_frame = 2;
++            p += 2;
++            len -= 2;
+         }
+         s->at = strtoul(p, &end, 10);
+         if (end == p || *end != ':') {
+@@ -280,12 +313,43 @@
+             unsigned long long hold = (s->hold * 60ull + 999ull) / 1000ull;
+ 
+             if (tick < s->at || tick >= s->at + (hold ? hold : 1))
++                continue;
++        } else if (s->by_frame) {
++            struct seq_step *w = &s_seq[port][i];
++
++            if (!w->frame_t) {
++                unsigned long due = s->at;
++                if (s->by_frame == 2) {
++                    if (i == 0 || !s_seq[port][i - 1].said)
++                        continue;           /* the step before has not pressed */
++                    due += s_seq[port][i - 1].said_frame;
++                }
++                if (hle_d3d8_shadow_swaps() < due)
++                    continue;
++                w->frame_t = t + 1;             /* 0 means "not reached" */
++            }
++            if (t + 1 >= w->frame_t + s->hold)
+                 continue;
+         } else if (t < s->at || t >= (unsigned long long)s->at + s->hold) {
+             continue;
+         }
+         for (k = 0; k < s->nkeys; k++)
+             fake_apply(g, s->keys[k]);
++        /* RECOMP_INPUT_SEQ_LOG=1: when each step first presses, at which ms
++         * and which frame -- how a wall-clock route is turned into an
++         * f<frame> one. */
++        if (!s->said) {
++            static int log = -1;
++            if (log < 0) {
++                const char *v = getenv("RECOMP_INPUT_SEQ_LOG");
++                log = v && *v && *v != '0';
++            }
++            s_seq[port][i].said = 1;
++            s_seq[port][i].said_frame = hle_d3d8_shadow_swaps();
++            if (log)
++                fprintf(stderr, "  [PAD] port %u step %d pressed at %llu ms, frame %lu\n",
++                        port + 1u, i + 1, t, hle_d3d8_shadow_swaps());
++        }
+     }
+ }
+ 
+@@ -348,13 +412,17 @@
+  * are recorded as pushed fully one way past half travel, which is all the
+  * script can replay; a press shorter than 120 ms is kept at 120 ms so a title
+  * polling at 30 Hz still sees it on replay. Recording ignores a script that is
+- * also running, so a recorded run can start from a scripted menu path. */
++ * also running, so a recorded run can start from a scripted menu path.
++ * RECOMP_INPUT_RECORD_FRAMES=1 writes each press at the title's frame
++ * instead, as f<frame>:<control>:<hold ms> (see f<frame> above), so the
++ * recording replays at the same screens however the wall clock moves. */
+ #define RECORD_MIN_HOLD 120u
+ static FILE *s_rec;
+ static int s_rec_checked;
+ static unsigned long long s_rec_t0, s_rec_down[sizeof FAKE / sizeof FAKE[0]];
+ static unsigned char s_rec_on[sizeof FAKE / sizeof FAKE[0]];
+ static unsigned long s_rec_steps;
++static int s_rec_frames;
+ 
+ static int record_pressed(const RecompInputGamepad *g, int i)
+ {
+@@ -385,8 +453,11 @@
+         const char *path = getenv("RECOMP_INPUT_RECORD");
+         s_rec_checked = 1;
+         if (path && *path) {
++            const char *fr = getenv("RECOMP_INPUT_RECORD_FRAMES");
+             s_rec = fopen(path, "w");
+-            fprintf(stderr, "  [PAD] recording controller 1 to %s%s\n", path,
++            s_rec_frames = fr && *fr && *fr != '0';
++            fprintf(stderr, "  [PAD] recording controller 1 to %s%s%s\n", path,
++                    s_rec_frames ? ", timed by the title's frames" : "",
+                     s_rec ? "" : " -- could not open it");
+             fflush(stderr);
+         }
+@@ -397,6 +468,7 @@
+         s_rec_t0 = GetTickCount64();
+     t = GetTickCount64() - s_rec_t0;
+     for (i = 0; i < (int)(sizeof FAKE / sizeof FAKE[0]); i++) {
++        static unsigned long long down_frame[sizeof FAKE / sizeof FAKE[0]];
+         int on;
+ 
+         if (strncmp(FAKE[i].name, "dpad_", 5) == 0)
+@@ -404,12 +476,14 @@
+         on = record_pressed(g, i);
+         if (on && !s_rec_on[i]) {
+             s_rec_down[i] = t;
++            down_frame[i] = hle_d3d8_shadow_swaps();
+         } else if (!on && s_rec_on[i]) {
+             unsigned long long hold = t - s_rec_down[i];
+             if (hold < RECORD_MIN_HOLD)
+                 hold = RECORD_MIN_HOLD;
+-            fprintf(s_rec, "%s%llu:%s:%llu", s_rec_steps++ ? "," : "",
+-                    s_rec_down[i], FAKE[i].name, hold);
++            fprintf(s_rec, "%s%s%llu:%s:%llu", s_rec_steps++ ? "," : "",
++                    s_rec_frames ? "f" : "",
++                    s_rec_frames ? down_frame[i] : s_rec_down[i], FAKE[i].name, hold);
+             fflush(s_rec);
+         }
+         s_rec_on[i] = (unsigned char)on;

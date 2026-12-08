@@ -1,0 +1,92 @@
+Title project: CITH_BOOT_LEVEL=<n> starts a scripted run inside a level.
+
+Every scripted check walked logos, new game, the Fish's dialogue and the hub:
+205-245 s before the level was on screen. This asks the game's own state
+machine (sub_0009C430) for a level from the front end, the way its Bonus
+Levels menu does (exit state 5 and the requested level), 90 frames after the
+front end first draws. A level is on screen about 16 s after launch.
+CITH_BOOT_LEVEL_AGAIN=<frames> then loads CITH_BOOT_LEVEL_NEXT (or the same
+level) on top, level to level, to test what a second load leaves behind.
+CITH_BOOT_LEVEL_FROM_HUB=1 waits for the hub instead of the front end (a saved
+game loaded by the script's own menu presses) and goes from there.
+Without the variable nothing changes. Not for play: the save is a new game's.
+tools/quick.sh wraps it.
+
+Title project only (titles/catinthehat is not tracked by the clone, so apply
+with `patch -p1 -d recompose`). No re-lift needed: it is called from the
+existing sub_000CE120 wrapper.
+
+Verified 2026-11-26: Boiler (24) on screen at 16 s; Boiler then Boiler2 (25)
+in 58 s (runs boot1, boot2, q-cr2).
+
+--- a/titles/catinthehat/src/recomp_manual.c	2026-11-26 15:44:12
++++ b/titles/catinthehat/src/recomp_manual.c	2026-11-26 16:00:18
+@@ -551,9 +551,68 @@
+     }
+ }
+ 
++/* CITH_BOOT_LEVEL=<n>: for scripted test runs, go from the front end straight
++ * into level n, as the game's own Bonus Levels menu does
++ * (FRONTEND_LevelsSelect, 0x145332: exit state 5 = front end to level, and
++ * the requested level). The state machine is sub_0009C430: the current level
++ * is [0x25ECC0] (0 front end, 1 hub), the requested one [0x25EC50], the exit
++ * state [0x29BD70]. Level numbers index the name table at 0x249280: 3 Plant,
++ * 6 Clock, 9 Fridge, 12 Gramfone, 15 ChemSet, 18 Bath, 21 Engine, 24 Boiler,
++ * 25 Boiler2, 26 BoilerB, 27 Washer, 30 Attic, 33-35 Boss1-3, 36 Secret (a
++ * level's second part is +1, its bonus +2). Asked once, after the front end
++ * has drawn 90 frames. CITH_BOOT_LEVEL_AGAIN=<frames>: once in a level for
++ * that many frames, go back through the hub and in again (level, then level
++ * to level), to test what a second load leaves behind.
++ * CITH_BOOT_LEVEL_FROM_HUB=1: wait for the hub instead (reached by the script's
++ * own menu presses, a saved game loaded, say) and go from there. Without the variable
++ * nothing changes. Not for play: the save is a new game's. */
++static void cith_boot_level(void)
++{
++    static int want = -2, again, phase, hub = -1;
++    static unsigned frames;
++    uint32_t cur, state;
++
++    if (want == -2) {
++        const char *v = getenv("CITH_BOOT_LEVEL"), *a = getenv("CITH_BOOT_LEVEL_AGAIN");
++        want = v && *v ? atoi(v) : -1;
++        again = a && *a ? atoi(a) : 0;
++    }
++    if (want < 2)
++        return;
++    cur = CITH_MEM32(0x25ECC0);
++    state = CITH_MEM32(0x29BD70);
++    if (state != 0) {
++        frames = 0;
++        return;
++    }
++    frames++;
++    if (hub < 0) {
++        const char *h = getenv("CITH_BOOT_LEVEL_FROM_HUB");
++        hub = h && *h && *h != '0';
++    }
++    if (phase == 0 && cur == (uint32_t)hub && frames >= 90) {
++        CITH_MEM32(0x25EC50) = (uint32_t)want;
++        CITH_MEM32(0x25EC54) = 0;      /* the level's first section */
++        CITH_MEM32(0x29BD70) = hub ? 3 : 5;
++        phase = 1;
++        frames = 0;
++        fprintf(stderr, "[CITH] boot: front end to level %d (CITH_BOOT_LEVEL)\n", want);
++    } else if (phase >= 1 && again > 0 && cur >= 2 && frames >= (unsigned)again) {
++        const char *n = getenv("CITH_BOOT_LEVEL_NEXT");
++        int next = n && *n ? atoi(n) : want;
++        CITH_MEM32(0x25EC50) = (uint32_t)next;
++        CITH_MEM32(0x25EC54) = 0;
++        CITH_MEM32(0x29BD70) = 3;
++        again = 0;
++        frames = 0;
++        fprintf(stderr, "[CITH] boot: level %u to level %d (CITH_BOOT_LEVEL_AGAIN)\n", cur, next);
++    }
++}
++
+ /* void CAMERA_SetupFrusta(void) -- name guessed */
+ void sub_000CE120(void)
+ {
++    cith_boot_level();
+     cith_wide_culling = cith_hor_plus() != 1.0f;
+     sub_000CE120_gen();
+     cith_wide_culling = 0;

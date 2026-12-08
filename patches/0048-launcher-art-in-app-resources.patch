@@ -1,0 +1,37 @@
+Launcher art: in a Mac app, look in Contents/Resources/art
+
+The launcher looks for art/<name>.png beside itself, which in a Mac app is
+Contents/MacOS, where only code belongs (signing). When it runs from
+Contents/MacOS it now looks in Contents/Resources/art instead; the port's
+tools/package-release.sh copies the logo and backdrop there.
+
+Verified 2026-11-26 with release v0.6-test (signed, notarised): the app's
+welcome, building and HD screens drawn offscreen with the art, after a full
+build from the disc image in a throwaway build folder. macOS only.
+
+diff --git a/src/launcher/launcher_art.c b/src/launcher/launcher_art.c
+index 324cd2f..5c018d1 100644
+--- a/src/launcher/launcher_art.c
++++ b/src/launcher/launcher_art.c
+@@ -216,6 +216,21 @@ void launcher_art_init(uint32_t title_id)
+         here[0] = '\0';
+     else
+         host_path_dirname(here);
++#ifdef __APPLE__
++    /* In a Mac app the launcher is Contents/MacOS/<name>, which may hold only
++     * code; its pictures are Contents/Resources/art. */
++    {
++        size_t n = strlen(here);
++        const char *tail = "/Contents/MacOS";
++        size_t t = strlen(tail);
++        char res[ART_PATH];
++
++        if (n >= t && !strcmp(here + n - t, tail)) {
++            snprintf(res, sizeof res, "%.*s/Contents/Resources", (int)(n - t), here);
++            snprintf(here, sizeof here, "%s", res);
++        }
++    }
++#endif
+     if (!cache_dir(title_id, dir, sizeof dir))
+         dir[0] = '\0';
+     snprintf(g_here, sizeof g_here, "%s", here);

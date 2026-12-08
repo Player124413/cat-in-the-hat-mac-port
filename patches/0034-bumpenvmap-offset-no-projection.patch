@@ -1,0 +1,134 @@
+Bump-environment stages: unprojected, with the bump offset
+
+The Cat in the Hat draws the heat haze over the boiler level's steam vents
+with haze.xpu: stage 0 a 64x64 P8 noise texture, stage 1 BUMPENVMAP over
+the scene texture (640x480 LIN_A8R8G8B8, coordinates in texels from
+sprite.xvu's oT1 = screen position). emit_xbox_textures handled
+BUMPENVMAP and BUMPENVMAP_LUM as PROJECT2D: it divided the coordinates by
+tc.w and left out the offset, so every pixel of a haze sprite read the
+same scene texel. Reported from hand play as grey blocky squares over the
+vents.
+
+Now, as xemu's psh.c has it: no divide by w, and the coordinates are moved
+by the earlier stage's texel through the bump-environment matrix
+(D3DTSS_BUMPENVMAT00/01/10/11, already forwarded from Xbox TSS 22-25,
+uploaded per stage in a new NV2APSConstants.bump_mat). A signed texture
+(SNORM on the host, U in red) is the offset as it is (tex_scale[n].z
+marks one). An unsigned texture gives U and V from blue and green, read
+as -1..1 about 128; xemu reads them as two's complement, which on this
+game's noise (spread round 128) makes the largest offsets, a scatter of
+loose pixels, where the biased reading gives a soft shimmer of about a
+pixel (the game's matrix is 4 texels). RECOMP_D3D8_BUMP_DOTMAP=3 picks
+xemu's reading. BUMPENVMAP_LUM still does not scale by the luminance.
+
+Checked: replay of capture c_11100 (boiler level, haze over two vents):
+squares gone, shimmer in their place (haze-before-after.png); live run
+boil2 at the play/ settings. Shared HLSL generator: needs the Windows
+TS2/BLiNX regression before upstream.
+
+--- a/src/d3d/d3d8_combiners.c
++++ b/src/d3d/d3d8_combiners.c
+@@ -764,9 +764,8 @@
+ 
+ /* The four texture registers from the title's own texture modes, in stage
+  * order (a dependent stage reads an earlier one). Each mode as xemu's
+- * psh.c has it, with these differences: BUMPENVMAP and BUMPENVMAP_LUM look
+- * up their own coordinates without the bump offset (the bump-environment
+- * matrix is a texture stage state not forwarded yet), CLIPPLANE kills
++ * psh.c has it, with these differences: BUMPENVMAP_LUM does not scale its
++ * result by the luminance (BUMPENVLSCALE/LOFFSET), CLIPPLANE kills
+  * nothing (PSCOMPAREMODE is not forwarded), DOT_ZW does not replace depth.
+  * A mode at a stage the hardware does not allow it at reads zero. */
+ static int emit_xbox_textures(const NV2ACombinerState *state, char *buf,
+@@ -794,10 +793,39 @@
+             EMIT("    r_t%d = float4(0, 0, 0, 1);\n", i);
+             break;
+         case XTM_PROJECT2D:
+-        case XTM_BUMPENVMAP:
+-        case XTM_BUMPENVMAP_LUM:
+             EMIT("    r_t%d = tex%d.Sample(samp%d, input.tc%d.xy / qdiv(input.tc%d.w)"
+                  " * tex_scale[%d].xy);\n", i, i, i, i, i, i);
++            break;
++        case XTM_BUMPENVMAP:
++        case XTM_BUMPENVMAP_LUM:
++            /* Not projected: the coordinates as they come, moved by the
++             * earlier stage's texel through the bump-environment matrix
++             * (xemu psh.c). A signed texture (SNORM on the host, U in red)
++             * is the offset as it is. An unsigned one gives U and V from
++             * blue and green, where they sit in an X8L8V8U8 texel, read
++             * as -1..1 about 128 (dotmap 1). xemu reads them as two's
++             * complement (dotmap 3, RECOMP_D3D8_BUMP_DOTMAP=3); Cat in the
++             * Hat's haze noise is a P8 texture spread round 128, which that
++             * turns into the largest offsets, a scatter of loose pixels, and
++             * this into a soft shimmer of about a pixel (matrix 4 texels).
++             * The haze over the boiler level's vents samples the screen this
++             * way; divided by w as a projected stage, every pixel read one
++             * texel, a grey square. */
++            if (i < 1)
++                break;
++            {
++                static int bump_map = -1;
++                if (bump_map < 0) {
++                    const char *e = getenv("RECOMP_D3D8_BUMP_DOTMAP");
++                    bump_map = e ? (atoi(e) & 3) : 1;
++                }
++                EMIT("    { float2 duv = tex_scale[%d].z > 0.5 ? r_t%d.rg : dotmap%d(r_t%d).bg;\n",
++                     in, in, bump_map, in);
++            }
++            EMIT("      float2 dst = float2(dot(bump_mat[%d].xz, duv), dot(bump_mat[%d].yw, duv));\n",
++                 i, i);
++            EMIT("      r_t%d = tex%d.Sample(samp%d, (input.tc%d.xy + dst) * tex_scale[%d].xy); }\n",
++                 i, i, i, i, i);
+             break;
+         case XTM_PROJECT3D:
+             EMIT("    r_t%d = tex%d.Sample(samp%d, input.tc%d.xyz / qdiv(input.tc%d.w));\n",
+@@ -1012,6 +1040,7 @@
+     EMIT("    uint4  shadow_func;\n");    /* x: D3DCMPFUNC, y: compare reversed */
+     EMIT("    float4 fog_params;\n");     /* start, end, density, D3DFOGMODE */
+     EMIT("    uint4  fog_src;\n");        /* x: NV2A_FOG_SRC_*, y: range fog */
++    EMIT("    float4 bump_mat[4];\n");    /* per stage: M00, M01, M10, M11 */
+     EMIT("};\n\n");
+ 
+     /* ---- Input structure ----
+@@ -1815,6 +1844,29 @@
+              * NV2APSConstants.tex_scale. */
+             cb->tex_scale[i][0] = cb->tex_scale[i][1] = 1.0f;
+             cb->tex_scale[i][2] = cb->tex_scale[i][3] = 0.0f;
++            /* .z: a signed (bump) texture, read as is by a later
++             * BUMPENVMAP stage. */
++            switch (format) {
++            case D3DFMT_Q8W8V8U8: case D3DFMT_X8L8V8U8:
++            case D3DFMT_V8U8: case D3DFMT_LIN_V8U8:
++            case D3DFMT_L6V5U5: case D3DFMT_LIN_L6V5U5:
++            case D3DFMT_V16U16: case D3DFMT_LIN_V16U16:
++                cb->tex_scale[i][2] = 1.0f; break;
++            default: break;
++            }
++            {
++                const DWORD *tss = d3d8_GetTSS(i);
++                if (tss) {
++                    memcpy(&cb->bump_mat[i][0], &tss[D3DTSS_BUMPENVMAT00], 4);
++                    memcpy(&cb->bump_mat[i][1], &tss[D3DTSS_BUMPENVMAT01], 4);
++                    memcpy(&cb->bump_mat[i][2], &tss[D3DTSS_BUMPENVMAT10], 4);
++                    memcpy(&cb->bump_mat[i][3], &tss[D3DTSS_BUMPENVMAT11], 4);
++                }
++            }
++            if (tex && d3d8_format_is_linear(format) && d3d8_base_size(tex, &w, &h) && w && h) {
++                cb->tex_scale[i][0] = 1.0f / (float)w;
++                cb->tex_scale[i][1] = 1.0f / (float)h;
++            }
+             /* The host holds depth 0..1; the title's r/q is in the format's
+              * own range, as the NV2A compares. */
+             switch (format) {
+--- a/src/d3d/d3d8_combiners.h
++++ b/src/d3d/d3d8_combiners.h
+@@ -337,6 +337,9 @@
+     UINT  fog_src;
+     UINT  fog_range;                        /* range fog: |distance| */
+     UINT  fog_pad[2];
++    /* Per stage, the bump-environment matrix (D3DTSS_BUMPENVMAT00, 01, 10,
++     * 11) a BUMPENVMAP stage moves its coordinates by. */
++    float bump_mat[NV2A_MAX_TEXTURES][4];
+ } NV2APSConstants;
+ 
+ /* NV2APSConstants.fog_src. The fog unit sits before the combiners, so their

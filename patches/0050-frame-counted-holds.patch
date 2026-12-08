@@ -1,0 +1,80 @@
+Frame-counted holds in RECOMP_INPUT_SEQ: "<button>:<n>f"
+
+A step's hold was always milliseconds of wall time, so a route that holds a
+stick for 1200 ms walks a different distance when the game runs slower (a
+4K capture saving every frame) than when it runs at full speed. A hold now
+may end in "f": "lstick_up:150f" holds for 150 of the title's frames
+(counted by presented swaps), the same as the "f<frame>" and "+f<n>" step
+times already were. A route timed only in frames walks the same path at any
+speed, so captures in two looks (a 640x480 "2003" run and a 4K run) show
+the same moment at the same frame.
+
+Verified 2026-11-27 on macOS with The Cat in the Hat: Toyland (35) and the
+Freezer (9) captured at scale 1 and scale 6 on the same frame-timed route
+match frame for frame. A hold without "f" is as before. Not checked on other
+titles, Windows or Linux. Shared input code, inert unless a route uses "f".
+
+diff --git a/src/hle/input_host.c b/src/hle/input_host.c
+index fc7afa2..73c9a1d 100644
+--- a/src/hle/input_host.c
++++ b/src/hle/input_host.c
+@@ -160,11 +160,17 @@ static void fake_apply(RecompInputGamepad *g, int i)
+  * at the same screen when something outside the game (a movie that takes
+  * longer to open, a slower machine, a window macOS throttles) moves the wall
+  * clock. A stretch where the title draws nothing, such as a blocking load,
+- * holds the script too, which is what a route wants. */
++ * holds the script too, which is what a route wants.
++ *
++ * A hold written <n>f (+f30:lstick_up:150f) lasts n of the title's frames
++ * instead of n ms, from the frame it first pressed on. With f and +f steps
++ * that makes a route depend on frames alone, so two runs at different
++ * speeds (a 4K capture and a 640x480 one) walk the same path. */
+ #define SEQ_MAX 1024
+ #define SEQ_PORTS 4
+ struct seq_step { unsigned long at, hold; int keys[4]; int nkeys; int by_tick, by_frame, said;
+-                  unsigned long long frame_t; unsigned long said_frame; };
++                  unsigned long long frame_t; unsigned long said_frame;
++                  int hold_frames; unsigned long hold_from; };
+ static struct seq_step s_seq[SEQ_PORTS][SEQ_MAX];
+ static int s_seq_count[SEQ_PORTS] = { -1, -1, -1, -1 };
+ static unsigned long long s_seq_t0;
+@@ -217,9 +223,12 @@ static void seq_parse(unsigned port, const char *env)
+                 s->keys[s->nkeys++] = k;
+             q += n;
+             if (q < p + len && *q == ':') {
+-                s->hold = strtoul(q + 1, NULL, 10);
++                char *he;
++                s->hold = strtoul(q + 1, &he, 10);
+                 if (!s->hold)
+                     s->hold = 200;
++                else if (he < p + len && *he == 'f')
++                    s->hold_frames = 1;     /* :<n>f -- held for n of the title's frames */
+                 break;
+             }
+             if (q < p + len && *q == '+')
+@@ -328,11 +337,23 @@ static void seq_input(unsigned port, RecompInputGamepad *g)
+                     continue;
+                 w->frame_t = t + 1;             /* 0 means "not reached" */
+             }
+-            if (t + 1 >= w->frame_t + s->hold)
++            if (!s->hold_frames && t + 1 >= w->frame_t + s->hold)
+                 continue;
+-        } else if (t < s->at || t >= (unsigned long long)s->at + s->hold) {
++        } else if (t < s->at || (!s->hold_frames && t >= (unsigned long long)s->at + s->hold)) {
+             continue;
+         }
++        if (s->hold_frames) {
++            /* :<n>f: held for n of the title's frames from the one it first
++             * pressed on, so a route plays out the same whether the title
++             * runs at 60 fps or slower (a 4K capture), where a hold in
++             * milliseconds covers fewer frames. */
++            struct seq_step *w = &s_seq[port][i];
++            unsigned long now_f = hle_d3d8_shadow_swaps();
++            if (!w->hold_from)
++                w->hold_from = now_f + 1;       /* 0 means "not pressed yet" */
++            if (now_f + 1 >= w->hold_from + s->hold)
++                continue;
++        }
+         for (k = 0; k < s->nkeys; k++)
+             fake_apply(g, s->keys[k]);
+         /* RECOMP_INPUT_SEQ_LOG=1: when each step first presses, at which ms

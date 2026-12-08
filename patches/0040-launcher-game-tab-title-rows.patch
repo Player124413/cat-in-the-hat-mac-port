@@ -1,0 +1,357 @@
+Launcher: a GAME tab for a title's own settings
+
+The launcher has rows for nine video settings and none for anything else in
+the settings file: post-processing, or a title's own keys (this port's
+shadow_soft, post_rim, water, skip_movies, pause_in_background). A player had
+to edit the .conf.
+
+- recomp_config: RecompTitleRow (key, label, help, the words written and the
+  words shown) and two functions on one line of the file,
+  recomp_settings_get_line and recomp_settings_set_line (replaced where it
+  stands, or added under "Other settings").
+- recomp_add_launcher(... DEFAULTS <file> ROWS): the DEFAULTS file also
+  defines recomp_title_rows[]; the launcher shows them as choice rows on a
+  GAME tab after VIDEO, starting from the file's word, else the title's
+  default, and saves them after recomp_settings_write. Without ROWS nothing
+  changes.
+- The window is 860 high, not 800: with the Widescreen row there are nine
+  video rows, and the help line ran into the footer.
+
+Verified 2026-11-26 on macOS: offscreen pictures of both tabs
+(RECOMP_LAUNCHER_SHOT, RECOMP_LAUNCHER_TAB=0/1) and a test of the two line
+functions on a scratch file. NOT checked: changing a row by hand in a real
+window and pressing Play; Windows and Linux builds. Shared code.
+
+diff -ruN a/src/config/recomp_config.c b/src/config/recomp_config.c
+--- a/src/config/recomp_config.c	2026-11-26 16:06:50
++++ b/src/config/recomp_config.c	2026-11-26 16:09:12
+@@ -623,6 +623,111 @@
+     fputs(kept, f);
+ }
+ 
++/* Is this line `key = ...`? Returns where the value starts, or NULL. */
++static const char *line_value(const char *line, const char *key)
++{
++    size_t klen = strlen(key);
++    const char *p = line;
++
++    while (*p == ' ' || *p == '\t')
++        p++;
++    if (strncmp(p, key, klen) != 0)
++        return NULL;
++    p += klen;
++    while (*p == ' ' || *p == '\t')
++        p++;
++    if (*p != '=')
++        return NULL;
++    p++;
++    while (*p == ' ' || *p == '\t')
++        p++;
++    return p;
++}
++
++int recomp_settings_get_line(const char *path, const char *key, char *out, size_t n)
++{
++    FILE *f = path && key && out && n ? fopen(path, "rb") : NULL;
++    char line[1024];
++    int found = 0;
++
++    if (!f)
++        return 0;
++    while (fgets(line, sizeof line, f)) {
++        const char *v = line_value(line, key);
++        size_t len;
++        if (!v)
++            continue;
++        len = strcspn(v, "\r\n");
++        while (len && (v[len - 1] == ' ' || v[len - 1] == '\t'))
++            len--;
++        if (len >= n)
++            len = n - 1;
++        memcpy(out, v, len);
++        out[len] = '\0';
++        found = 1;                       /* the last such line wins, as in a read */
++    }
++    fclose(f);
++    return found;
++}
++
++int recomp_settings_set_line(const char *path, const char *key, const char *value)
++{
++    FILE *f = path && key && value ? fopen(path, "rb") : NULL;
++    char line[1024], *text = NULL;
++    size_t used = 0, cap = 0;
++    int done = 0, ok;
++
++    if (!f)
++        return 0;
++    while (fgets(line, sizeof line, f)) {
++        char made[1024];
++        const char *put = line;
++        size_t len;
++
++        if (line_value(line, key)) {
++            if (done)
++                continue;                /* a second line for the key: dropped */
++            snprintf(made, sizeof made, "%s = %s\n", key, value);
++            put = made;
++            done = 1;
++        }
++        len = strlen(put);
++        if (used + len + 1 > cap) {
++            char *grown = (char *)realloc(text, cap = (used + len + 1) * 2);
++            if (!grown) {
++                free(text);
++                fclose(f);
++                return 0;
++            }
++            text = grown;
++        }
++        memcpy(text + used, put, len + 1);
++        used += len;
++    }
++    fclose(f);
++    f = fopen(path, "wb");
++    if (!f) {
++        free(text);
++        return 0;
++    }
++    if (text)
++        fputs(text, f);
++    if (!done) {
++        if (!text || !strstr(text, "# Other settings:"))
++            fprintf(f, "%s\n"
++                    "# Other settings: the game's own, or added by hand. Kept as they were\n"
++                    "# whenever this file is written again.\n",
++                    used && text[used - 1] != '\n' ? "\n" : "");
++        else if (used && text[used - 1] != '\n')
++            fputc('\n', f);
++        fprintf(f, "%s = %s\n", key, value);
++    }
++    ok = !ferror(f);
++    fclose(f);
++    free(text);
++    return ok;
++}
++
+ /* The one place the file's text is written: the runtime's first-run
+  * default and the launcher's save are the same function, so the comments
+  * a player reads cannot drift from the keys the runtime looks for. */
+diff -ruN a/src/config/recomp_config.h b/src/config/recomp_config.h
+--- a/src/config/recomp_config.h	2026-11-26 16:06:50
++++ b/src/config/recomp_config.h	2026-11-26 16:09:12
+@@ -332,6 +332,28 @@
+ const char *recomp_title_binding_default(const char *control);   /* NULL: none */
+ const char *recomp_title_setting_default(const char *key);       /* NULL: none */
+ 
++/* A title's own rows for the launcher's GAME tab (recomp_add_launcher(...
++ * ROWS), with DEFAULTS naming the file that defines recomp_title_rows[]):
++ * settings the toolkit has no row for -- the title's own keys, or any other
++ * line of the file. Each is a choice: `values` are the words written to the
++ * file, `labels` what the player reads, both NULL at the end and the same
++ * length. The table ends with a NULL key. A row starts at the file's value,
++ * else the title's default for the key (recomp_title_settings), else the
++ * first value. */
++typedef struct RecompTitleRow {
++    const char *key, *label, *help;
++    const char *const *values;
++    const char *const *labels;
++} RecompTitleRow;
++
++/* One line of the settings file, whichever section it is in: the value of
++ * `key` into out (1), or 0 when the file has no such line; and the line set
++ * to `key = value`, replaced where it stands or added under "Other
++ * settings". The launcher's GAME rows are read and saved with these, after
++ * recomp_settings_write has written the rest. */
++int recomp_settings_get_line(const char *path, const char *key, char *out, size_t n);
++int recomp_settings_set_line(const char *path, const char *key, const char *value);
++
+ /* Read the file at `path` into `s`, starting from the defaults. Absent
+  * keys keep their default, so an older file gains new settings rather
+  * than losing them. Returns 0 if the file could not be read at all. */
+diff -ruN a/src/launcher/CMakeLists.txt b/src/launcher/CMakeLists.txt
+--- a/src/launcher/CMakeLists.txt	2026-11-26 16:06:50
++++ b/src/launcher/CMakeLists.txt	2026-11-26 16:09:12
+@@ -26,7 +26,7 @@
+ # title's CMakeLists need not ask which host it is on.
+ 
+ function(recomp_add_launcher TARGET GAME_EXE)
+-    cmake_parse_arguments(_launcher "NO_WIDESCREEN;COOP;SHOWCASE" "DEFAULTS;BRAND;ICON;THEME;LOGO" "" ${ARGN})
++    cmake_parse_arguments(_launcher "NO_WIDESCREEN;COOP;SHOWCASE;ROWS" "DEFAULTS;BRAND;ICON;THEME;LOGO" "" ${ARGN})
+     set(_dir ${CMAKE_CURRENT_FUNCTION_LIST_DIR})
+ 
+     if(WIN32)
+@@ -199,6 +199,14 @@
+         get_filename_component(_defaults "${_launcher_DEFAULTS}" ABSOLUTE)
+         target_sources(${TARGET} PRIVATE "${_defaults}")
+         target_compile_definitions(${TARGET} PRIVATE LAUNCHER_TITLE_DEFAULTS=1)
++    endif()
++    # ROWS: the DEFAULTS file also defines recomp_title_rows[] (recomp_config.h):
++    # the title's own settings, as rows on a GAME tab after VIDEO.
++    if(_launcher_ROWS)
++        if(NOT _launcher_DEFAULTS)
++            message(FATAL_ERROR "recomp_add_launcher(${TARGET} ... ROWS) needs DEFAULTS <file>")
++        endif()
++        target_compile_definitions(${TARGET} PRIVATE LAUNCHER_TITLE_ROWS=1)
+     endif()
+     if(MSVC)
+         target_compile_options(${TARGET} PRIVATE
+diff -ruN a/src/launcher/launcher.c b/src/launcher/launcher.c
+--- a/src/launcher/launcher.c	2026-11-26 16:06:50
++++ b/src/launcher/launcher.c	2026-11-26 16:09:12
+@@ -125,6 +125,15 @@
+ static Row  g_video_rows[14];
+ static int  g_video_count;
+ 
++/* ---- the title's own rows (recomp_add_launcher ... ROWS): the GAME tab ---- */
++#ifdef LAUNCHER_TITLE_ROWS
++extern const RecompTitleRow recomp_title_rows[];
++#define GAME_ROWS_MAX 16
++static Row  g_game_rows[GAME_ROWS_MAX];
++static int  g_game_index[GAME_ROWS_MAX];
++static int  g_game_count;
++#endif
++
+ /* ---- System Link ---- */
+ 
+ /* The rows depend on the mode: a host is not asked for an address, and a
+@@ -282,6 +291,53 @@
+     g_video_count = (int)(r - g_video_rows);
+ }
+ 
++#ifdef LAUNCHER_TITLE_ROWS
++/* Each row starts at the file's word, else the title's default, else the
++ * first of its values. */
++static void build_game_rows(const char *path)
++{
++    const RecompTitleRow *t = recomp_title_rows;
++    int n = 0;
++
++    memset(g_game_rows, 0, sizeof g_game_rows);
++    for (; t->key && n < GAME_ROWS_MAX; t++, n++) {
++        Row *r = &g_game_rows[n];
++        char word[128];
++        const char *have = NULL;
++        int i;
++
++        if (path && recomp_settings_get_line(path, t->key, word, sizeof word))
++            have = word;
++        else
++            have = recomp_title_setting_default(t->key);
++        g_game_index[n] = 0;
++        for (i = 0; have && t->values[i]; i++) {
++            /* The same word, or the same number written another way (0.4). */
++            char *ea, *eb;
++            double a = strtod(t->values[i], &ea), b = strtod(have, &eb);
++            if (strcmp(t->values[i], have) == 0 ||
++                (ea != t->values[i] && !*ea && eb != have && !*eb && a == b))
++                g_game_index[n] = i;
++        }
++        r->label = t->label;
++        r->help = t->help;
++        r->kind = ROW_CHOICE;
++        r->choices = t->labels;
++        r->ival = &g_game_index[n];
++    }
++    g_game_count = n;
++}
++
++static void save_game_rows(const char *path)
++{
++    int i;
++
++    for (i = 0; i < g_game_count; i++)
++        recomp_settings_set_line(path, recomp_title_rows[i].key,
++                                 recomp_title_rows[i].values[g_game_index[i]]);
++}
++#endif
++
+ static const char *link_mode_label(int i)
+ {
+     switch (i) {
+@@ -1117,6 +1173,11 @@
+     recomp_settings_defaults(&g_settings);
+     if (recomp_settings_path(g_title_id, path, sizeof path))
+         recomp_settings_read(path, &g_settings);
++    else
++        path[0] = '\0';
++#ifdef LAUNCHER_TITLE_ROWS
++    build_game_rows(path[0] ? path : NULL);
++#endif
+ 
+     g_widescreen = g_settings.widescreen;
+     k_frame_caps = recomp_title_keeps_time() ? k_frame_caps_time : k_frame_caps_console;
+@@ -1218,7 +1279,12 @@
+ 
+     if (!recomp_settings_path(g_title_id, path, sizeof path))
+         return 0;
+-    return recomp_settings_write(path, &g_settings);
++    if (!recomp_settings_write(path, &g_settings))
++        return 0;
++#ifdef LAUNCHER_TITLE_ROWS
++    save_game_rows(path);
++#endif
++    return 1;
+ }
+ 
+ /* ---------------------------------------------------------------- launch */
+@@ -1323,8 +1389,13 @@
+ 
+ /* ----------------------------------------------------------------- state */
+ 
++#ifdef LAUNCHER_TITLE_ROWS
++typedef enum { TAB_VIDEO, TAB_GAME, TAB_INPUT, TAB_LINK, TAB_ABOUT, TAB_COUNT } Tab;
++static const char *const k_tab_names[TAB_COUNT] = { "VIDEO", "GAME", "INPUT", "SYSTEM LINK", "ABOUT" };
++#else
+ typedef enum { TAB_VIDEO, TAB_INPUT, TAB_LINK, TAB_ABOUT, TAB_COUNT } Tab;
+ static const char *const k_tab_names[TAB_COUNT] = { "VIDEO", "INPUT", "SYSTEM LINK", "ABOUT" };
++#endif
+ 
+ static Tab    g_tab;
+ static Tab    g_tab_from;
+@@ -1344,6 +1415,12 @@
+         *count = g_link_count;
+         return g_link_rows;
+     }
++#ifdef LAUNCHER_TITLE_ROWS
++    if (g_tab == TAB_GAME) {
++        *count = g_game_count;
++        return g_game_rows;
++    }
++#endif
+     *count = 0;
+     return NULL;
+ }
+@@ -1470,6 +1547,9 @@
+ static void rows_for_tab(void)
+ {
+     g_rows_on_tab = (g_tab == TAB_VIDEO) ? g_video_count
++#ifdef LAUNCHER_TITLE_ROWS
++                  : (g_tab == TAB_GAME)  ? g_game_count
++#endif
+                   : (g_tab == TAB_INPUT) ? BIND_ROWS_VISIBLE
+                   : (g_tab == TAB_LINK)  ? g_link_count : 0;
+     if (g_sel >= g_rows_on_tab)
+@@ -2228,6 +2308,10 @@
+ 
+     if (g_tab == TAB_VIDEO) {
+         draw_rows(g_video_rows, g_video_count, 0);
++#ifdef LAUNCHER_TITLE_ROWS
++    } else if (g_tab == TAB_GAME) {
++        draw_rows(g_game_rows, g_game_count, 0);
++#endif
+     } else if (g_tab == TAB_LINK) {
+         draw_link();
+     } else if (g_tab == TAB_INPUT) {
+diff -ruN a/src/launcher/launcher.h b/src/launcher/launcher.h
+--- a/src/launcher/launcher.h	2026-11-26 16:09:28
++++ b/src/launcher/launcher.h	2026-11-26 16:09:12
+@@ -22,7 +22,7 @@
+ #define LAUNCHER_WINDOW_H 660
+ #else
+ #define LAUNCHER_WINDOW_W 900
+-#define LAUNCHER_WINDOW_H 800           /* eight Video rows, their help, the footer */
++#define LAUNCHER_WINDOW_H 860           /* nine Video rows, their help, the footer */
+ #endif
+ 
+ /* Keys, as the front end reports them and as launcher.c asks after them. A
