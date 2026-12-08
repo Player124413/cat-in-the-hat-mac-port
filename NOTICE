@@ -1,0 +1,13 @@
+# License Scope
+
+Copyright 2026 John DeBrey / Pushback Games
+
+The port's own code (the recompiler configuration, runtime, Mac/Metal layer, patches and build scripts) is licensed under GPL-3.0. It is built on Recompose, which is also GPL-3.0.
+
+The GPL-3.0 license does NOT cover:
+
+- The original game *The Cat in the Hat* (2003, Xbox)
+- The recompiled game code produced from your disc
+- Any disc assets (textures, sounds, movies, etc.)
+
+Those remain with their respective rights holders. Players must supply their own legally owned copy of the game.

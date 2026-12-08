@@ -10,7 +10,26 @@
 
 *Apple Silicon (M1 or newer), macOS 13 Ventura or later. About 195 MB. Signed and notarised by Apple.* All versions are on the [releases page](../../releases). Pictures and more on the [website](https://pushbackgames.com/cat-in-the-hat/).
 
-<!-- Trailer: once it's public on YouTube, link it here as a thumbnail image. -->
+[![Watch the trailer](https://img.youtube.com/vi/PazkwLWt7jc/maxresdefault.jpg)](https://youtu.be/PazkwLWt7jc)
+
+---
+
+## Quick answers
+
+**Can I play The Cat in the Hat (2003 Xbox game) on a Mac?**
+Yes. This free app runs the game natively on Apple Silicon Macs (M1 or newer, macOS 13 or later). You need your own copy of the Xbox disc.
+
+**Which Macs does it run on?**
+Apple Silicon Macs (M1 or newer) running macOS 13 Ventura or later. Intel Macs are not supported in this release.
+
+**Do I need the original game?**
+Yes. You need your own disc image of the Xbox version of the game. The app contains no part of the game. It recompiles the game from your disc into a native Mac app.
+
+**Is it free?**
+Yes, and it stays free.
+
+**How do I install it?**
+Download the app, drag it to Applications, open it, and add your Xbox disc image. The app builds the game in about a minute. Full steps are below.
 
 ---
 
@@ -96,5 +115,7 @@ Testing other versions of the disc and reporting bugs helps the most. See [CONTR
 ## Credits and licence
 
 Built with [Recompose](https://github.com/Joshspeakman/recompose) by [Joshspeakman](https://github.com/Joshspeakman), which is licensed under GPL-3.0; the app carries its licence and notices. The HD textures were made with open upscaling models, whose authors and licences are listed in [CREDITS.md](CREDITS.md).
+
+This port's own code (the recompiler configuration, runtime, Mac/Metal layer, patches and build scripts) is published here under GPL-3.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details on what the license covers. The GPL-3.0 license does NOT cover the original game, the recompiled game code or any disc assets, which remain with their respective rights holders.
 
 *The Cat in the Hat*, its characters and the game belong to their respective owners. This project is not affiliated with or endorsed by them.
