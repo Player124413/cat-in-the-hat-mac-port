@@ -10,6 +10,8 @@
 
 *Apple Silicon (M1 or newer), macOS 13 Ventura or later. About 195 MB. Signed and notarised by Apple.* All versions are on the [releases page](../../releases). Pictures and more on the [website](https://pushbackgames.com/cat-in-the-hat/).
 
+[![Watch the trailer](https://img.youtube.com/vi/PazkwLWt7jc/maxresdefault.jpg)](https://youtu.be/PazkwLWt7jc)
+
 ---
 
 ## Quick answers
@@ -114,6 +116,6 @@ Testing other versions of the disc and reporting bugs helps the most. See [CONTR
 
 Built with [Recompose](https://github.com/Joshspeakman/recompose) by [Joshspeakman](https://github.com/Joshspeakman), which is licensed under GPL-3.0; the app carries its licence and notices. The HD textures were made with open upscaling models, whose authors and licences are listed in [CREDITS.md](CREDITS.md).
 
-This port's own code (the recompiler configuration, runtime, Mac/Metal layer, patches and build scripts) is published here under the MIT License. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details on what the license covers. The MIT License does NOT cover the original game, the recompiled game code or any disc assets, which remain with their respective rights holders.
+This port's own code (the recompiler configuration, runtime, Mac/Metal layer, patches and build scripts) is published here under GPL-3.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details on what the license covers. The GPL-3.0 license does NOT cover the original game, the recompiled game code or any disc assets, which remain with their respective rights holders.
 
 *The Cat in the Hat*, its characters and the game belong to their respective owners. This project is not affiliated with or endorsed by them.

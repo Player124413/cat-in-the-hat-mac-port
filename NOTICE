@@ -1,8 +1,10 @@
 # License Scope
 
-The MIT License in this repository covers only the work by Pushback Games and John DeBrey: the recompiler configuration, runtime, Mac/Metal layer, patches and build scripts that make up this port. This code is being published here under MIT.
+Copyright 2026 John DeBrey / Pushback Games
 
-The MIT License does NOT cover:
+The port's own code (the recompiler configuration, runtime, Mac/Metal layer, patches and build scripts) is licensed under GPL-3.0. It is built on Recompose, which is also GPL-3.0.
+
+The GPL-3.0 license does NOT cover:
 
 - The original game *The Cat in the Hat* (2003, Xbox)
 - The recompiled game code produced from your disc
