@@ -96,7 +96,7 @@ def main():
         [str(sdk_tools(a.sdk, "aapt2")), "dump", "badging", str(apk)], text=True)
     if f"package: name='{a.package}'" not in badging:
         raise ValueError(f"manifest does not name package {a.package}")
-    min_sdk = re.search(r"^sdkVersion:'([^']+)'", badging, re.MULTILINE)
+    min_sdk = re.search(r"^minSdkVersion:'([^']+)'", badging, re.MULTILINE)
     if not min_sdk or min_sdk.group(1) != "30":
         raise ValueError("manifest minimum SDK is not 30; aapt2 reported:\n" + badging)
     target_sdk = re.search(r"^targetSdkVersion:'([^']+)'", badging, re.MULTILINE)

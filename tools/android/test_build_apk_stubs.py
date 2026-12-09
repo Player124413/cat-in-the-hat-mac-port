@@ -83,7 +83,7 @@ elif name == "aapt2":
             z.writestr("resources.arsc", b"stub resources\n")
     elif args[:2] == ["dump", "badging"]:
         print("package: name='org.xboxrecomp.catinthehat' versionCode='1' versionName='1.0'")
-        print("sdkVersion:'30'")
+        print("minSdkVersion:'30'")
         print("targetSdkVersion:'34'")
         print("application-label:'The Cat in the Hat'")
     else:
