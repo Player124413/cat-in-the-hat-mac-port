@@ -369,7 +369,7 @@ index 0000000000000000000000000000000000000000..1340a4448e23e73a2d5bacb7390517a7
 +            name.setInputType(InputType.TYPE_CLASS_TEXT);
 +            name.setText(profileName(getContext(), profile));
 +            name.setSelectAllOnFocus(true);
-+            int pad = dp(20);
++            int pad = Math.round(dp(20));
 +            name.setPadding(pad, pad / 2, pad, pad / 2);
 +            new AlertDialog.Builder(getContext())
 +                .setTitle("Save touch profile")
