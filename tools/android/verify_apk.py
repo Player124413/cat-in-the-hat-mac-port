@@ -9,6 +9,7 @@ only these commands, so a packaging regression fails even without an NDK.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -95,8 +96,12 @@ def main():
         [str(sdk_tools(a.sdk, "aapt2")), "dump", "badging", str(apk)], text=True)
     if f"package: name='{a.package}'" not in badging:
         raise ValueError(f"manifest does not name package {a.package}")
-    if "sdkVersion:'30'" not in badging:
-        raise ValueError("manifest does not target the expected minimum SDK (30)")
+    min_sdk = re.search(r"^sdkVersion:'([^']+)'", badging, re.MULTILINE)
+    if not min_sdk or min_sdk.group(1) != "30":
+        raise ValueError("manifest minimum SDK is not 30; aapt2 reported:\n" + badging)
+    target_sdk = re.search(r"^targetSdkVersion:'([^']+)'", badging, re.MULTILINE)
+    if not target_sdk or target_sdk.group(1) != "34":
+        raise ValueError("manifest target SDK is not 34; aapt2 reported:\n" + badging)
     if "application-label:'The Cat in the Hat'" not in badging:
         raise ValueError("manifest does not contain the expected application label")
     print("verify_apk: alignment, signature and manifest OK")

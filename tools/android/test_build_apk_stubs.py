@@ -84,6 +84,7 @@ elif name == "aapt2":
     elif args[:2] == ["dump", "badging"]:
         print("package: name='org.xboxrecomp.catinthehat' versionCode='1' versionName='1.0'")
         print("sdkVersion:'30'")
+        print("targetSdkVersion:'34'")
         print("application-label:'The Cat in the Hat'")
     else:
         raise SystemExit("stub aapt2: unsupported " + repr(args))
