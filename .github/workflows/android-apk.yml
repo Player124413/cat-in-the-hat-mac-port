@@ -94,6 +94,14 @@ jobs:
             --sdk "$ANDROID_HOME" \
             --package org.xboxrecomp.catinthehat \
             --xbe-sha1 c2c8aafabefb2ad671fb709f61526bfdb4868f9d
+      - name: Preserve APK for verification debugging
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cat-in-the-hat-unverified-apk-debug
+          path: ${{ runner.temp }}/cat-in-the-hat-arm64-v8a.apk
+          if-no-files-found: ignore
+          retention-days: 3
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:

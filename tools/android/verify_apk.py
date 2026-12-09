@@ -106,5 +106,8 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, subprocess.CalledProcessError, zipfile.BadZipFile) as e:
+        message = str(e).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
         print(f"verify_apk: {e}", file=sys.stderr)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print(f"::error title=APK verification failed::{message}", file=sys.stderr)
         sys.exit(1)
