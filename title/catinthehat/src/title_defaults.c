@@ -6,11 +6,13 @@
  * both start from the same values and the launcher's GAME tab shows the
  * settings the toolkit has no row for.
  *
- * The defaults are the look checked in play: 3x (2x on a base M1 or M2:
- * recomp_host_recommended_scale), widescreen, full screen,
- * soft shadows, ambient shading, a mild glow and sharpening, better water,
- * the company logos skipped. Frame interpolation stays off (1): see patch
- * 0038 in the port's notes.
+ * The desktop defaults are the look checked in play: 3x (2x on a base M1 or
+ * M2: recomp_host_recommended_scale), widescreen, full screen, soft shadows,
+ * ambient shading, a mild glow and sharpening, better water, and the company
+ * logos skipped. Android starts at the guest's native resolution with a
+ * cheaper filter and adaptive quality; a phone should not inherit a Mac's
+ * supersampling and 16x anisotropy. Frame interpolation stays off (1): see
+ * patch 0038 in the port's notes.
  */
 #include <stddef.h>
 #include "recomp_config.h"
@@ -21,20 +23,31 @@
 const char *const recomp_title_bindings[] = { NULL };
 
 const char *const recomp_title_settings[] = {
+#if defined(__ANDROID__)
+    "resolution_scale",    "1",
+    "anisotropy",          "4",
+    "post_soften",         "off",
+    "post_sharpen",        "0.20",
+    "resolve_filter",      "box",
+    "shadow_soft",         "0",
+    "adaptive_quality",    "auto",
+    "target_fps",          "60",
+#else
     "resolution_scale",    "auto",   /* 3, or 2 on a base M1 or M2 */
-    "widescreen",          "1",
-    "fullscreen",          "1",
     "anisotropy",          "16",
     "post_soften",         "sharp",
+    "post_sharpen",        "0.40",
+    "resolve_filter",      "sharp",
+    "shadow_soft",         "1.5",
+#endif
+    "widescreen",          "1",
+    "fullscreen",          "1",
     "frame_interp",        "1",
     "post_ao",             "1",
     "post_ao_strength",    "0.60",
     "post_bloom",          "1",
     "post_bloom_strength", "0.06",
     "post_bloom_threshold","0.80",
-    "post_sharpen",        "0.40",
-    "resolve_filter",      "sharp",
-    "shadow_soft",         "1.5",
     "post_rim",            "0",
     "water",               "1",
     "skip_movies",         "vug, universal, dreamworks, magenta",

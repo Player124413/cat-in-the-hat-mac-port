@@ -64,6 +64,17 @@ Xbox disc, and you need the Recompose toolkit.
    notarising need your own Apple Developer ID; the script's ID is the port
    author's.
 
+## Android (experimental)
+
+Android uses a different, currently available Recompose base and carries its own
+merged patch. See [docs/android.md](docs/android.md) for the pinned base,
+preparation script, touch controls, adaptive quality, benchmark and validation
+limits. In short:
+
+```bash
+tools/android/prepare_recompose.sh
+```
+
 ## Not in this repository
 
 The game's program, recompiled game code, disc files and extracted assets, HD

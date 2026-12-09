@@ -108,6 +108,13 @@ Press **F11** while it's on screen, then [open a bug report](../../issues/new/ch
 
 The game isn't emulated. The app carries [Recompose](https://github.com/Joshspeakman/recompose), a static recompiler for original Xbox games. The first time you open the app, it translates the game's program from your disc into native Apple Silicon code and builds it on your Mac. The graphics run on Metal (through Vulkan and MoltenVK), and the game's sound is mixed on the Mac with the Xbox's own 3D-sound arithmetic.
 
+## Android (experimental)
+
+An experimental Android bring-up is in development, with on-device game
+building, touch controls with editable layouts, adaptive quality and a
+diagnostic FPS benchmark. It is not yet a verified release and has not been
+tested on a physical Android device. See [docs/android.md](docs/android.md).
+
 ## Helping out
 
 Testing other versions of the disc and reporting bugs helps the most. See [CONTRIBUTING.md](CONTRIBUTING.md). If you like it, a ⭐ helps other Mac players find it.

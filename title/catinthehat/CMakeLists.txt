@@ -90,25 +90,31 @@ set(GAME_SOURCES
 #   src/recomp/recomp_dispatch.h     - binary search dispatch table
 #   src/recomp/recomp_types.h        - register model, ICALL macros, MEM helpers
 
-add_executable(${PROJECT_NAME}
-    ${GAME_SOURCES}
-    ${RECOMP_GEN_SOURCES}
-)
-# A windowed program on Windows (WinMain, no console); a plain executable
-# elsewhere, whose main() hands the title its own thread (host_main_posix).
-if(WIN32)
-    set_target_properties(${PROJECT_NAME} PROPERTIES WIN32_EXECUTABLE ON)
-endif()
+if(ANDROID)
+    # The APK carries the engine as libmain.so. The player's legally owned
+    # disc is lifted and compiled on the device into libgame.so; this target
+    # is only the title half of that pair. The Java launcher replaces the
+    # desktop launcher on this platform.
+    add_library(${PROJECT_NAME} OBJECT
+        ${GAME_SOURCES}
+        ${RECOMP_GEN_SOURCES}
+    )
+    set_target_properties(${PROJECT_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
+    xboxrecomp_android_libraries(${PROJECT_NAME})
+else()
+    add_executable(${PROJECT_NAME}
+        ${GAME_SOURCES}
+        ${RECOMP_GEN_SOURCES}
+    )
+    # A windowed program on Windows (WinMain, no console); a plain executable
+    # elsewhere, whose main() hands the title its own thread (host_main_posix).
+    if(WIN32)
+        set_target_properties(${PROJECT_NAME} PROPERTIES WIN32_EXECUTABLE ON)
+    endif()
 
-# Link against the xboxrecomp umbrella target (all 6 runtime libraries)
-target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
-
-# Include paths for generated recomp headers
-target_include_directories(${PROJECT_NAME} PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
-    ${XBOXRECOMP_DIR}/include
-)
+    # Link against the xboxrecomp umbrella target (all runtime libraries).
+    target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
 
 # Host libraries needed at link time. Off Windows the runtime libraries
 # bring their own (pthreads, dl, SDL3 and its frameworks).
@@ -129,6 +135,15 @@ else()
     # functions (-rdynamic on Linux; a Mach-O executable exports them as is).
     set_target_properties(${PROJECT_NAME} PROPERTIES ENABLE_EXPORTS ON)
 endif()
+endif()  # ANDROID
+
+# Include paths for generated recomp headers, shared by the desktop
+# executable and Android's title object library.
+target_include_directories(${PROJECT_NAME} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
+    ${XBOXRECOMP_DIR}/include
+)
 
 # MSVC-specific: large address aware, increase section limit for big generated files
 if(MSVC)
@@ -193,7 +208,7 @@ recomp_title_widescreen(HOR_PLUS REGISTER 96 102 108 54)
 # The launcher: first-run set-up in a self-building release, the settings and
 # Play. DEFAULTS and ROWS: this title's defaults and its GAME tab
 # (src/title_defaults.c).
-if(COMMAND recomp_add_launcher)
+if(COMMAND recomp_add_launcher AND NOT ANDROID)
     recomp_add_launcher(${PROJECT_NAME}_launcher $<TARGET_FILE_NAME:${PROJECT_NAME}>
         DEFAULTS src/title_defaults.c ROWS HOME BRAND "Cat in the Hat Mac Port"
         GAME_NAME "The Cat in the Hat"

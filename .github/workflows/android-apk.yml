@@ -1,0 +1,103 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "title/catinthehat/**"
+      - "src/**"
+      - "include/**"
+      - "cmake/**"
+      - "patches/android/**"
+      - "tools/android/**"
+      - "docs/android.md"
+      - ".github/workflows/android-apk.yml"
+  pull_request:
+    paths:
+      - "title/catinthehat/**"
+      - "src/**"
+      - "include/**"
+      - "cmake/**"
+      - "patches/android/**"
+      - "tools/android/**"
+      - "docs/android.md"
+      - ".github/workflows/android-apk.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stub-package:
+    name: APK pipeline smoke test (stubs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Prepare pinned Recompose tree
+        run: tools/android/prepare_recompose.sh "$RUNNER_TEMP/recompose-android"
+      - name: Exercise full packaging pipeline with deterministic stubs
+        run: >-
+          python3 tools/android/test_build_apk_stubs.py
+          --toolkit "$RUNNER_TEMP/recompose-android"
+
+  build-apk:
+    name: Build and verify arm64-v8a APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    needs: stub-package
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Android SDK packages
+        uses: android-actions/setup-android@v3
+      - name: Install Android platform, build tools, and NDK
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;27.2.12479018"
+      - name: Install CMake and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+      - name: Prepare pinned Recompose tree
+        run: tools/android/prepare_recompose.sh "$RUNNER_TEMP/recompose-android"
+      - name: Fetch Android runtime dependencies
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          python3 "$RUNNER_TEMP/recompose-android/tools/android/fetch_deps.py" \
+            --ndk "$ANDROID_NDK_HOME" \
+            --deps "$RUNNER_TEMP/android-deps"
+      - name: Build engine-only APK
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          export RECOMP_USER_DIR="$RUNNER_TEMP/recomp-user"
+          python3 "$RUNNER_TEMP/recompose-android/tools/android/build_apk.py" \
+            --project "$RUNNER_TEMP/recompose-android/titles/catinthehat" \
+            --package org.xboxrecomp.catinthehat \
+            --label "The Cat in the Hat" \
+            --recipe "$RUNNER_TEMP/recompose-android/config/releases/catinthehat.json" \
+            --sdk "$ANDROID_HOME" \
+            --ndk "$ANDROID_NDK_HOME" \
+            --deps "$RUNNER_TEMP/android-deps" \
+            --out "$RUNNER_TEMP/cat-in-the-hat-arm64-v8a.apk"
+      - name: Verify APK contents, alignment, signature, and manifest
+        run: |
+          python3 tools/android/verify_apk.py \
+            --apk "$RUNNER_TEMP/cat-in-the-hat-arm64-v8a.apk" \
+            --sdk "$ANDROID_HOME" \
+            --package org.xboxrecomp.catinthehat \
+            --xbe-sha1 c2c8aafabefb2ad671fb709f61526bfdb4868f9d
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cat-in-the-hat-android-arm64
+          path: ${{ runner.temp }}/cat-in-the-hat-arm64-v8a.apk
+          if-no-files-found: error
+          retention-days: 14
